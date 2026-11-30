@@ -1,6 +1,7 @@
 import datetime
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -11,6 +12,14 @@ MP4_PATH = os.getenv("OUTPUT_MP4_PATH", "top25-latest.mp4")
 USED_JSON_PATH = os.getenv("USED_JSON_PATH", "used_bulletins.json")
 GITHUB_REPOSITORY = os.getenv("GITHUB_REPOSITORY", "")
 RELEASE_TAG = os.getenv("RELEASE_TAG", "latest-bulletin")
+
+BTV_VOICE_ROTATION = [
+    {"slot": "F1", "gender": "female", "voice": "en-IN-NeerjaNeural", "rate": "+2%", "pitch": "+0Hz"},
+    {"slot": "M1", "gender": "male", "voice": "en-IN-PrabhatNeural", "rate": "+0%", "pitch": "+0Hz"},
+    {"slot": "F2", "gender": "female", "voice": "en-IN-NeerjaExpressiveNeural", "rate": "+4%", "pitch": "+1Hz"},
+    {"slot": "M2", "gender": "male", "voice": "en-IN-AaravNeural", "rate": "+1%", "pitch": "-1Hz"},
+    {"slot": "F3", "gender": "female", "voice": "en-IN-KavyaNeural", "rate": "+2%", "pitch": "+1Hz"},
+]
 
 BTV_BULLETIN_FOOTER = "\n".join([
     "━━━━━━━━━━━━━━━━━━━━",
@@ -23,6 +32,12 @@ BTV_BULLETIN_FOOTER = "\n".join([
     "",
     "#BreakingNews #IndiaNews #TamilNadu #TopNews #BrahminsTV #NewsBulletin"
 ])
+
+
+def pick_voice_for_slide(slide_index: int, story: dict | None = None) -> dict:
+    if not BTV_VOICE_ROTATION:
+        raise ValueError("BTV_VOICE_ROTATION must not be empty")
+    return BTV_VOICE_ROTATION[slide_index % len(BTV_VOICE_ROTATION)]
 
 
 def ist_slot_label():
@@ -38,6 +53,32 @@ def ist_slot_label():
     else:
         slot = "10 PM Night"
     return f"{slot} Bulletin ({date_str})"
+
+
+def _sanitize_headline(title):
+    t = re.sub(r"\s+", " ", str(title or "")).strip()
+    if not t:
+        return ""
+    t = re.sub(
+        r"\b(?:West Bengal\s+)?(?:Chief Minister|CM)\s+Mamata Banerjee\b",
+        "Former West Bengal CM Mamata Banerjee",
+        t,
+        flags=re.IGNORECASE,
+    )
+    t = re.sub(
+        r"\bMamata Banerjee\s*,?\s*(?:the\s+)?(?:sitting\s+|current\s+)?(?:West Bengal\s+)?(?:Chief Minister|CM)\b",
+        "Mamata Banerjee, Former West Bengal CM",
+        t,
+        flags=re.IGNORECASE,
+    )
+    return t
+
+
+def _headline_key(title):
+    cleaned = re.sub(r"[^a-z0-9\s]", " ", title.lower())
+    cleaned = re.sub(r"\bthirteen\b", "13", cleaned)
+    tokens = [w for w in cleaned.split() if len(w) >= 3]
+    return " ".join(sorted(set(tokens))[:8])
 
 
 def extract_aired_headlines():
@@ -66,15 +107,23 @@ def extract_aired_headlines():
                 items = [v for v in vals if isinstance(v, dict)]
 
     titles = []
+    seen_keys = set()
     for entry in items:
         if isinstance(entry, str):
-            t = entry.strip()
+            raw_t = entry
         elif isinstance(entry, dict):
-            t = str(entry.get("title") or entry.get("headline") or "").strip()
+            raw_t = entry.get("title") or entry.get("headline") or ""
         else:
-            t = ""
-        if t and t not in titles:
-            titles.append(t)
+            raw_t = ""
+        t = _sanitize_headline(raw_t)
+        if not t or t in titles:
+            continue
+        h_key = _headline_key(t)
+        if h_key and h_key in seen_keys:
+            continue
+        if h_key:
+            seen_keys.add(h_key)
+        titles.append(t)
     return titles[:25]
 
 
