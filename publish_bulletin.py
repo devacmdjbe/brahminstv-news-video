@@ -7,6 +7,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from google.oauth2.credentials import Credentials
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaFileUpload
+
 GRAPH_VERSION = "v27.0"
 MP4_PATH = os.getenv("OUTPUT_MP4_PATH", "top25-latest.mp4")
 USED_JSON_PATH = os.getenv("USED_JSON_PATH", "used_bulletins.json")
@@ -398,6 +402,84 @@ def publish_linkedin_video(viral_title, full_caption):
     print("LinkedIn Video published:", post_res)
 
 
+def publish_youtube_video(viral_title, full_caption):
+    client_id = os.getenv("YOUTUBE_CLIENT_ID", "").strip()
+    client_secret = os.getenv("YOUTUBE_CLIENT_SECRET", "").strip()
+    refresh_token = os.getenv("YOUTUBE_REFRESH_TOKEN", "").strip()
+    playlist_id = os.getenv("YOUTUBE_PLAYLIST_ID", "").strip()
+
+    if not client_id or not client_secret or not refresh_token:
+        print("YouTube skipped: missing YOUTUBE_CLIENT_ID, YOUTUBE_CLIENT_SECRET, or YOUTUBE_REFRESH_TOKEN")
+        return
+
+    creds = Credentials(
+        token=None,
+        refresh_token=refresh_token,
+        token_uri="https://oauth2.googleapis.com/token",
+        client_id=client_id,
+        client_secret=client_secret,
+        scopes=[
+            "https://www.googleapis.com/auth/youtube.upload",
+            "https://www.googleapis.com/auth/youtube",
+        ],
+    )
+    youtube = build("youtube", "v3", credentials=creds, cache_discovery=False)
+
+    yt_title = viral_title[:100]
+    yt_description = full_caption[:5000]
+    body = {
+        "snippet": {
+            "title": yt_title,
+            "description": yt_description,
+            "tags": [
+                "Brahmins TV",
+                "News Bulletin",
+                "Top 25 News",
+                "India News",
+                "Tamil Nadu News",
+                "Breaking News",
+            ],
+            "categoryId": "25",
+        },
+        "status": {
+            "privacyStatus": "public",
+            "selfDeclaredMadeForKids": False,
+        },
+    }
+
+    media = MediaFileUpload(MP4_PATH, mimetype="video/mp4", resumable=True)
+    request = youtube.videos().insert(
+        part="snippet,status",
+        body=body,
+        media_body=media,
+    )
+
+    response = None
+    while response is None:
+        _, response = request.next_chunk()
+
+    video_id = response.get("id")
+    if not video_id:
+        raise RuntimeError(f"YouTube upload returned no video id: {response}")
+
+    print(f"YouTube Video published: https://www.youtube.com/watch?v={video_id}")
+
+    if playlist_id:
+        pl_res = youtube.playlistItems().insert(
+            part="snippet",
+            body={
+                "snippet": {
+                    "playlistId": playlist_id,
+                    "resourceId": {
+                        "kind": "youtube#video",
+                        "videoId": video_id,
+                    },
+                }
+            },
+        ).execute()
+        print(f"Added video {video_id} to playlist {playlist_id}:", pl_res.get("id"))
+
+
 def main():
     if not os.path.exists(MP4_PATH):
         raise FileNotFoundError(f"Bulletin MP4 not found at {MP4_PATH}")
@@ -413,6 +495,7 @@ def main():
         ("Facebook", lambda: publish_facebook_video(viral_title, full_caption)),
         ("Instagram", lambda: publish_instagram_reel(full_caption)),
         ("LinkedIn", lambda: publish_linkedin_video(viral_title, full_caption)),
+        ("YouTube", lambda: publish_youtube_video(viral_title, full_caption)),
     ]:
         try:
             fn()
@@ -420,7 +503,7 @@ def main():
             print(f"{name} publish failed: {exc}")
             errors.append(f"{name}: {exc}")
 
-    if len(errors) == 3:
+    if len(errors) == 4:
         raise RuntimeError("All social bulletin publishes failed: " + " | ".join(errors))
 
 
