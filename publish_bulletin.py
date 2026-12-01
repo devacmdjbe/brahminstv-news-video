@@ -44,19 +44,45 @@ def pick_voice_for_slide(slide_index: int, story: dict | None = None) -> dict:
     return BTV_VOICE_ROTATION[slide_index % len(BTV_VOICE_ROTATION)]
 
 
-def ist_slot_label():
+def ist_slot_info():
     ist_now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=5, minutes=30)))
     hr = ist_now.hour
     date_str = ist_now.strftime("%d %b %Y")
     if hr < 10:
-        slot = "7 AM Morning"
+        short_slot = "7 AM"
+        long_slot = "7 AM Morning"
     elif hr < 15:
-        slot = "12 PM Afternoon"
+        short_slot = "12 PM"
+        long_slot = "12 PM Afternoon"
     elif hr < 20:
-        slot = "5 PM Evening"
+        short_slot = "5 PM"
+        long_slot = "5 PM Evening"
     else:
-        slot = "10 PM Night"
-    return f"{slot} Bulletin ({date_str})"
+        short_slot = "10 PM"
+        long_slot = "10 PM Night"
+    return {
+        "date_str": date_str,
+        "short_slot": short_slot,
+        "long_slot": long_slot,
+        "full_label": f"{long_slot} Bulletin ({date_str})",
+    }
+
+
+def ist_slot_label():
+    return ist_slot_info()["full_label"]
+
+
+def _trim_at_word_boundary(text: str, max_len: int) -> str:
+    clean = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(clean) <= max_len:
+        return clean
+    if max_len <= 4:
+        return clean[:max_len].strip()
+    cut = clean[: max_len - 3]
+    if " " in cut:
+        cut = cut.rsplit(" ", 1)[0]
+    cut = cut.rstrip(" ,;:-|•/—")
+    return f"{cut}..." if cut else clean[:max_len].strip()
 
 
 def _sanitize_headline(title):
@@ -132,28 +158,31 @@ def extract_aired_headlines():
 
 
 def build_viral_copy():
-    slot = ist_slot_label()
+    slot_meta = ist_slot_info()
+    slot = slot_meta["full_label"]
     headlines = extract_aired_headlines()
 
     lead = headlines[0] if len(headlines) >= 1 else "Top National, Tamil Nadu & Global Headlines"
     second = headlines[1] if len(headlines) >= 2 else ""
     third = headlines[2] if len(headlines) >= 3 else ""
 
-    if second:
-        viral_title = f"🚨 {lead} | {second} — Brahmins TV {slot}"
-    else:
-        viral_title = f"🚨 {lead} — Brahmins TV Top 25 {slot}"
-    viral_title = viral_title[:220]
+    prefix = f"BTV TOP 25 NEWS SHOTS | {slot_meta['date_str']}, {slot_meta['short_slot']}"
+    viral_title = _trim_at_word_boundary(f"{prefix} | {lead}", 98)
 
     if len(headlines) >= 3:
         lead_para = (
-            f"WATCH TOP 25 NEWS SHOTS: {lead}, {second}, and {third} headline "
+            f"WATCH {prefix}: {lead}, {second}, and {third} headline "
             f"Brahmins TV's fast-paced {slot} roundup."
         )
+    elif second:
+        lead_para = (
+            f"WATCH {prefix}: {lead} and {second} lead "
+            f"Brahmins TV's {slot} roundup."
+        )
     else:
-        lead_para = f"WATCH TOP 25 NEWS SHOTS: {lead} leads Brahmins TV's {slot} roundup."
+        lead_para = f"WATCH {prefix}: {lead} leads Brahmins TV's {slot} roundup."
 
-    highlights = headlines[3:10]
+    highlights = headlines[1:10]
     bullet_block = ""
     if highlights:
         bullet_lines = "\n".join(f"• {h}" for h in highlights)
@@ -391,7 +420,7 @@ def publish_linkedin_video(viral_title, full_caption):
             },
             "content": {
                 "media": {
-                    "title": viral_title[:200],
+                    "title": viral_title[:100],
                     "id": video_urn,
                 }
             },
@@ -425,14 +454,18 @@ def publish_youtube_video(viral_title, full_caption):
     )
     youtube = build("youtube", "v3", credentials=creds, cache_discovery=False)
 
-    yt_title = viral_title[:100]
+    yt_title = _trim_at_word_boundary(viral_title, 98)
     yt_description = full_caption[:5000]
     body = {
         "snippet": {
             "title": yt_title,
             "description": yt_description,
+            "defaultLanguage": "en-IN",
+            "defaultAudioLanguage": "en-IN",
             "tags": [
                 "Brahmins TV",
+                "News Shots",
+                "BTV Top 25 News Shots",
                 "News Bulletin",
                 "Top 25 News",
                 "India News",
