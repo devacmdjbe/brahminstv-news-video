@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """
 Brahmins TV - Top 25 News Shots Vertical (9:16) Bulletin Builder
-Uses edge-tts neural voices (en-IN-NeerjaNeural / en-IN-PrabhatNeural) with
-retry & fallback resilience, applies targeted Tamil/English pronunciation
-rules, filters out bio/profile stubs, generic launch roundups, and evergreen
-essays, deduplicates near-identical stories, locks per-segment audio and
-visuals in exact sync, and renders at 720x1280 (720p 9:16) within 165s.
+Uses edge-tts neural voices with 5 distinct speaker profiles, retry & fallback
+resilience, a dedicated opening beat + 1.1s pause before story #1, a guaranteed
+closing segment within the 165s cap, targeted Tamil/English pronunciation
+rules, non-news filtering, near-duplicate removal, and 720x1280 MP4 output.
 """
 
 import asyncio
@@ -34,6 +33,12 @@ TARGET_MAX_SECONDS = 165.0     # Strict 2m 45s cap for Shorts / Reels
 DEDUP_LOOKBACK_HOURS = 36
 MAX_STORY_AGE_HOURS = float(os.environ.get("MAX_STORY_AGE_HOURS", "5"))
 SEGMENT_TAIL_PAD_SEC = 0.55    # Clean pause after narration so audio never bleeds across cuts
+OPENING_PAUSE_SEC = 1.10       # Clear pause after opening line before Story 01 begins
+CLOSING_SPOKEN_TEXT = (
+    "That is all in this bulletin on Brahmins TV. "
+    "Stay tuned for more updates."
+)
+CLOSING_HEADLINE_TEXT = "Brahmins TV — Unbowed. Unafraid."
 
 TEMPLATE_PATH = os.environ.get("STUDIO_TEMPLATE_PATH", "assets/studio_template_9x16.png")
 
@@ -52,13 +57,13 @@ LOCAL_SOURCE_CANDIDATES = [
     "data/archive.csv",
 ]
 
-# 5-voice rotation (3 Female + 2 Male) using verified en-IN neural voices
+# 5 distinct voice profiles (3 Female + 2 Male) with distinct neural voices, pitch, and rate
 FIVE_VOICE_ROSTER: List[Dict[str, Any]] = [
-    {"id": "F1", "gender": "F", "voice": "en-IN-NeerjaNeural", "rate": "+0%"},
-    {"id": "M1", "gender": "M", "voice": "en-IN-PrabhatNeural", "rate": "-2%"},
-    {"id": "F2", "gender": "F", "voice": "en-IN-NeerjaNeural", "rate": "+2%"},
-    {"id": "M2", "gender": "M", "voice": "en-IN-PrabhatNeural", "rate": "-5%"},
-    {"id": "F3", "gender": "F", "voice": "en-IN-NeerjaNeural", "rate": "-2%"},
+    {"id": "F1", "gender": "F", "voice": "en-IN-NeerjaNeural", "rate": "+1%", "pitch": "+0Hz"},
+    {"id": "M1", "gender": "M", "voice": "en-IN-PrabhatNeural", "rate": "+0%", "pitch": "+0Hz"},
+    {"id": "F2", "gender": "F", "voice": "en-GB-SoniaNeural", "rate": "+2%", "pitch": "+1Hz"},
+    {"id": "M2", "gender": "M", "voice": "en-GB-RyanNeural", "rate": "-1%", "pitch": "-2Hz"},
+    {"id": "F3", "gender": "F", "voice": "en-AU-NatashaNeural", "rate": "+1%", "pitch": "+0Hz"},
 ]
 
 VIRAL_KEYWORDS = [
@@ -262,7 +267,7 @@ def load_previously_used_fingerprints() -> Tuple[Set[str], List[Dict[str, Any]]]
                 headers={
                     "Authorization": f"Bearer {token}",
                     "Accept": "application/vnd.github+json",
-                    "User-Agent": "BrahminsTV-BulletinBuilder/3.4",
+                    "User-Agent": "BrahminsTV-BulletinBuilder/3.5",
                 },
             )
             with urllib.request.urlopen(req, timeout=8) as resp:
@@ -271,7 +276,7 @@ def load_previously_used_fingerprints() -> Tuple[Set[str], List[Dict[str, Any]]]
                 if asset.get("name") == "used_bulletins.json" and asset.get("browser_download_url"):
                     areq = urllib.request.Request(
                         asset["browser_download_url"],
-                        headers={"User-Agent": "BrahminsTV-BulletinBuilder/3.4"},
+                        headers={"User-Agent": "BrahminsTV-BulletinBuilder/3.5"},
                     )
                     with urllib.request.urlopen(areq, timeout=8) as aresp:
                         remote_list = json.loads(aresp.read().decode("utf-8"))
@@ -542,7 +547,7 @@ def fetch_fresh_between_bulletins(
             try:
                 req = urllib.request.Request(
                     feed_url,
-                    headers={"User-Agent": "BrahminsTV-BulletinBuilder/3.4"},
+                    headers={"User-Agent": "BrahminsTV-BulletinBuilder/3.5"},
                 )
                 with urllib.request.urlopen(req, timeout=12) as resp:
                     payload = json.loads(resp.read().decode("utf-8"))
@@ -598,7 +603,7 @@ def generate_clean_fallback_visual(story_num: int, pw: int, ph: int) -> Image.Im
         ((20, 16, 44), (16, 44, 62), (225, 182, 74)),
         ((36, 15, 24), (18, 24, 52), (212, 164, 58)),
     ]
-    c_top, c_bot, gold = themes[(story_num - 1) % len(themes)]
+    c_top, c_bot, gold = themes[(max(1, story_num) - 1) % len(themes)]
     card = Image.new("RGB", (pw, ph), c_top)
     draw = ImageDraw.Draw(card)
 
@@ -676,7 +681,12 @@ def wrap_lines_clean(
     return lines
 
 
-def build_headline_card(headline: str, story_num: int, total_stories: int) -> Image.Image:
+def build_headline_card(
+    headline: str,
+    story_num: Optional[int],
+    total_stories: Optional[int],
+    badge_text: Optional[str] = None,
+) -> Image.Image:
     nx1, ny1, nx2, ny2 = SLOT_NEWS
     box_w, box_h = nx2 - nx1, ny2 - ny1
     card = Image.new("RGBA", (box_w, box_h), (0, 0, 0, 0))
@@ -689,10 +699,17 @@ def build_headline_card(headline: str, story_num: int, total_stories: int) -> Im
     inner_h = box_h - top_margin - bottom_margin
 
     counter_font = load_font(15)
-    counter_txt = f"{story_num:02d} / {total_stories:02d}"
-    cbbox = draw.textbbox((0, 0), counter_txt, font=counter_font)
-    cw = cbbox[2] - cbbox[0]
-    draw.text((box_w - cw - 18, 10), counter_txt, font=counter_font, fill=(245, 200, 75, 255))
+    if badge_text:
+        counter_txt = badge_text
+    elif story_num is not None and total_stories is not None:
+        counter_txt = f"{story_num:02d} / {total_stories:02d}"
+    else:
+        counter_txt = ""
+
+    if counter_txt:
+        cbbox = draw.textbbox((0, 0), counter_txt, font=counter_font)
+        cw = cbbox[2] - cbbox[0]
+        draw.text((box_w - cw - 18, 10), counter_txt, font=counter_font, fill=(245, 200, 75, 255))
 
     headline_clean = clean_display_text(headline)
     chosen_size = 28
@@ -780,20 +797,21 @@ async def _fetch_edge_tts_with_retry(
     text: str,
     primary_voice: str,
     rate: str,
+    pitch: str,
     out_mp3: str,
 ) -> None:
     fallback_voice = "en-IN-PrabhatNeural" if primary_voice == "en-IN-NeerjaNeural" else "en-IN-NeerjaNeural"
     attempts = [
-        (primary_voice, rate),
-        (primary_voice, "+0%"),
-        (fallback_voice, "+0%"),
+        (primary_voice, rate, pitch),
+        (primary_voice, "+0%", "+0Hz"),
+        (fallback_voice, "+0%", "+0Hz"),
     ]
     last_err: Optional[Exception] = None
-    for idx_a, (v_name, v_rate) in enumerate(attempts):
+    for idx_a, (v_name, v_rate, v_pitch) in enumerate(attempts):
         try:
             if os.path.exists(out_mp3):
                 os.remove(out_mp3)
-            comm = edge_tts.Communicate(text=text, voice=v_name, rate=v_rate)
+            comm = edge_tts.Communicate(text=text, voice=v_name, rate=v_rate, pitch=v_pitch)
             await comm.save(out_mp3)
             if os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 200:
                 return
@@ -807,22 +825,25 @@ async def _fetch_edge_tts_with_retry(
 def synthesize_padded_segment_wav(
     spoken_text: str,
     out_wav: str,
-    idx: int,
+    voice_idx: int,
+    seg_tag: str,
     workdir: str,
+    tail_pad_sec: float = SEGMENT_TAIL_PAD_SEC,
 ) -> Tuple[float, int]:
     """
-    Synthesizes neural speech, appends exact silence padding, and snaps segment
-    duration to an exact multiple of FPS frames so audio and cards stay in sync.
+    Synthesizes neural speech using one of the 5 voice profiles, appends exact
+    silence padding, and snaps segment duration to an exact multiple of FPS frames.
     """
-    voice_cfg = FIVE_VOICE_ROSTER[idx % len(FIVE_VOICE_ROSTER)]
-    raw_mp3 = os.path.join(workdir, f"seg_{idx:02d}_edge.mp3")
-    raw_wav = os.path.join(workdir, f"seg_{idx:02d}_raw.wav")
+    voice_cfg = FIVE_VOICE_ROSTER[voice_idx % len(FIVE_VOICE_ROSTER)]
+    raw_mp3 = os.path.join(workdir, f"{seg_tag}_edge.mp3")
+    raw_wav = os.path.join(workdir, f"{seg_tag}_raw.wav")
 
     asyncio.run(
         _fetch_edge_tts_with_retry(
             text=spoken_text,
             primary_voice=str(voice_cfg["voice"]),
             rate=str(voice_cfg["rate"]),
+            pitch=str(voice_cfg["pitch"]),
             out_mp3=raw_mp3,
         )
     )
@@ -836,9 +857,9 @@ def synthesize_padded_segment_wav(
 
     speech_dur = probe_duration_seconds(raw_wav)
     if speech_dur <= 0.3:
-        raise RuntimeError(f"Failed to synthesize audio for segment {idx} ({voice_cfg['id']})")
+        raise RuntimeError(f"Failed to synthesize audio for {seg_tag} ({voice_cfg['id']})")
 
-    target_dur = max(3.0, speech_dur + SEGMENT_TAIL_PAD_SEC)
+    target_dur = max(2.2, speech_dur + tail_pad_sec)
     num_frames = int(math.ceil(target_dur * FPS))
     exact_dur = num_frames / float(FPS)
 
@@ -865,16 +886,22 @@ def render_segment_video_only(
     headline: str,
     num_frames: int,
     workdir: str,
-    idx: int,
-    story_num: int,
-    total_stories: int,
+    seg_tag: str,
+    direction: int,
+    story_num: Optional[int] = None,
+    total_stories: Optional[int] = None,
+    badge_text: Optional[str] = None,
 ) -> str:
-    seg_mp4 = os.path.join(workdir, f"seg_{idx:02d}_vid.mp4")
+    seg_mp4 = os.path.join(workdir, f"{seg_tag}_vid.mp4")
 
     px1, py1, px2, py2 = SLOT_PHOTO
     base_photo = fit_cover(photo_rgb, px2 - px1, py2 - py1)
-    headline_card = build_headline_card(headline, story_num, total_stories)
-    direction = 1 if (idx % 2 == 0) else -1
+    headline_card = build_headline_card(
+        headline=headline,
+        story_num=story_num,
+        total_stories=total_stories,
+        badge_text=badge_text,
+    )
 
     proc = subprocess.Popen(
         [
@@ -908,7 +935,7 @@ def render_segment_video_only(
     except BrokenPipeError:
         err_out = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
         proc.wait()
-        raise RuntimeError(f"FFmpeg pipe closed early on segment {idx}: {err_out[-600:]}")
+        raise RuntimeError(f"FFmpeg pipe closed early on {seg_tag}: {err_out[-600:]}")
     finally:
         if proc.stdin and not proc.stdin.closed:
             proc.stdin.close()
@@ -918,7 +945,7 @@ def render_segment_video_only(
         proc.stderr.close()
     ret = proc.wait()
     if ret != 0:
-        raise RuntimeError(f"FFmpeg failed on segment {idx} (code {ret}): {err_out[-600:]}")
+        raise RuntimeError(f"FFmpeg failed on {seg_tag} (code {ret}): {err_out[-600:]}")
 
     return seg_mp4
 
@@ -990,27 +1017,60 @@ def main() -> None:
         )
 
     output_path = os.environ.get("OUTPUT_MP4_PATH", "top25-latest.mp4")
+    px1, py1, px2, py2 = SLOT_PHOTO
+    pw, ph = px2 - px1, py2 - py1
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        planned_segments: List[Dict[str, Any]] = []
-        running_sec = 0.0
+        voice_cursor = 0
+
+        # 1) Dedicated Opening segment + 1.10s pause before Story 01
+        opening_wav = os.path.join(tmpdir, "seg_opening.wav")
+        opening_spoken = expand_for_tts("Top news stories right now on Brahmins TV.")
+        opening_dur, opening_frames = synthesize_padded_segment_wav(
+            spoken_text=opening_spoken,
+            out_wav=opening_wav,
+            voice_idx=voice_cursor,
+            seg_tag="opening",
+            workdir=tmpdir,
+            tail_pad_sec=OPENING_PAUSE_SEC,
+        )
+        voice_cursor += 1
+
+        # 2) Pre-synthesize Closing segment so its exact duration is reserved inside 165s
+        closing_wav = os.path.join(tmpdir, "seg_closing.wav")
+        closing_spoken = expand_for_tts(CLOSING_SPOKEN_TEXT)
+        closing_dur, closing_frames = synthesize_padded_segment_wav(
+            spoken_text=closing_spoken,
+            out_wav=closing_wav,
+            voice_idx=voice_cursor,
+            seg_tag="closing",
+            workdir=tmpdir,
+            tail_pad_sec=SEGMENT_TAIL_PAD_SEC,
+        )
+        voice_cursor += 1
+
+        story_budget_sec = max(10.0, TARGET_MAX_SECONDS - opening_dur - closing_dur)
+        planned_stories: List[Dict[str, Any]] = []
+        stories_sec = 0.0
 
         for idx, item in enumerate(candidates):
-            if idx == 0:
-                spoken = expand_for_tts(
-                    f"Top news stories right now on Brahmins TV. {item['title']}."
-                )
-            else:
-                spoken = expand_for_tts(f"{item['title']}.")
+            spoken = expand_for_tts(f"{item['title']}.")
+            wav_path = os.path.join(tmpdir, f"seg_story_{idx:02d}.wav")
+            exact_dur, num_frames = synthesize_padded_segment_wav(
+                spoken_text=spoken,
+                out_wav=wav_path,
+                voice_idx=voice_cursor,
+                seg_tag=f"story_{idx:02d}",
+                workdir=tmpdir,
+                tail_pad_sec=SEGMENT_TAIL_PAD_SEC,
+            )
+            voice_cursor += 1
 
-            wav_path = os.path.join(tmpdir, f"seg_{idx:02d}.wav")
-            exact_dur, num_frames = synthesize_padded_segment_wav(spoken, wav_path, idx, tmpdir)
-
-            if idx > 0 and (running_sec + exact_dur) > TARGET_MAX_SECONDS:
+            if planned_stories and (stories_sec + exact_dur) > story_budget_sec:
                 break
 
-            running_sec += exact_dur
-            planned_segments.append(
+            stories_sec += exact_dur
+            planned_stories.append(
                 {
                     "idx": idx,
                     "item": item,
@@ -1020,14 +1080,34 @@ def main() -> None:
                 }
             )
 
-        total_aired = len(planned_segments)
-        print(f"[INFO] Locked {total_aired} stories for exact runtime {running_sec:.2f}s (<= {TARGET_MAX_SECONDS:.0f}s)")
+        total_aired = len(planned_stories)
+        planned_total_sec = opening_dur + stories_sec + closing_dur
+        print(
+            f"[INFO] Locked {total_aired} stories + opening + closing = "
+            f"{planned_total_sec:.2f}s (<= {TARGET_MAX_SECONDS:.0f}s)"
+        )
 
         video_segments: List[str] = []
         wav_segments: List[str] = []
         aired_items: List[Dict[str, str]] = []
 
-        for pos, seg_info in enumerate(planned_segments):
+        # Render Opening segment
+        opening_photo = generate_clean_fallback_visual(1, pw, ph)
+        opening_vid = render_segment_video_only(
+            base_template=base_template,
+            photo_rgb=opening_photo,
+            headline="Top News Stories Right Now",
+            num_frames=opening_frames,
+            workdir=tmpdir,
+            seg_tag="opening",
+            direction=1,
+            badge_text="OPENING",
+        )
+        video_segments.append(opening_vid)
+        wav_segments.append(opening_wav)
+
+        # Render Story segments
+        for pos, seg_info in enumerate(planned_stories):
             story_num = pos + 1
             item = seg_info["item"]
             photo = load_story_photo(item["image_url"], story_num)
@@ -1037,13 +1117,29 @@ def main() -> None:
                 headline=item["title"],
                 num_frames=seg_info["num_frames"],
                 workdir=tmpdir,
-                idx=seg_info["idx"],
+                seg_tag=f"story_{seg_info['idx']:02d}",
+                direction=1 if (pos % 2 == 0) else -1,
                 story_num=story_num,
                 total_stories=total_aired,
             )
             video_segments.append(vid_path)
             wav_segments.append(seg_info["wav_path"])
             aired_items.append(item)
+
+        # Render Closing segment at the end
+        closing_photo = generate_clean_fallback_visual(2, pw, ph)
+        closing_vid = render_segment_video_only(
+            base_template=base_template,
+            photo_rgb=closing_photo,
+            headline=CLOSING_HEADLINE_TEXT,
+            num_frames=closing_frames,
+            workdir=tmpdir,
+            seg_tag="closing",
+            direction=-1,
+            badge_text="CLOSING",
+        )
+        video_segments.append(closing_vid)
+        wav_segments.append(closing_wav)
 
         assemble_master_bulletin(video_segments, wav_segments, output_path, tmpdir)
         save_used_fingerprints(aired_items, prior_entries)
