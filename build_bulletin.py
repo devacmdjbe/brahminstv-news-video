@@ -1087,12 +1087,17 @@ def main() -> None:
             f"{planned_total_sec:.2f}s (<= {TARGET_MAX_SECONDS:.0f}s)"
         )
 
+        # Preload story photos once so Opening and Closing can reuse 1st and last story images
+        story_photos: List[Image.Image] = []
+        for pos, seg_info in enumerate(planned_stories):
+            story_photos.append(load_story_photo(seg_info["item"]["image_url"], pos + 1))
+
         video_segments: List[str] = []
         wav_segments: List[str] = []
         aired_items: List[Dict[str, str]] = []
 
-        # Render Opening segment
-        opening_photo = generate_clean_fallback_visual(1, pw, ph)
+        # Render Opening segment using 1st news story photo
+        opening_photo = story_photos[0] if story_photos else generate_clean_fallback_visual(1, pw, ph)
         opening_vid = render_segment_video_only(
             base_template=base_template,
             photo_rgb=opening_photo,
@@ -1110,7 +1115,7 @@ def main() -> None:
         for pos, seg_info in enumerate(planned_stories):
             story_num = pos + 1
             item = seg_info["item"]
-            photo = load_story_photo(item["image_url"], story_num)
+            photo = story_photos[pos]
             vid_path = render_segment_video_only(
                 base_template=base_template,
                 photo_rgb=photo,
@@ -1126,8 +1131,8 @@ def main() -> None:
             wav_segments.append(seg_info["wav_path"])
             aired_items.append(item)
 
-        # Render Closing segment at the end
-        closing_photo = generate_clean_fallback_visual(2, pw, ph)
+        # Render Closing segment at the end using last news story photo
+        closing_photo = story_photos[-1] if story_photos else generate_clean_fallback_visual(2, pw, ph)
         closing_vid = render_segment_video_only(
             base_template=base_template,
             photo_rgb=closing_photo,
