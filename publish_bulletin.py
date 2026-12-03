@@ -14,6 +14,7 @@ from googleapiclient.http import MediaFileUpload
 GRAPH_VERSION = "v27.0"
 MP4_PATH = os.getenv("OUTPUT_MP4_PATH", "top25-latest.mp4")
 USED_JSON_PATH = os.getenv("USED_JSON_PATH", "used_bulletins.json")
+BULLETIN_CARDS_JSON_PATH = os.getenv("BULLETIN_CARDS_JSON_PATH", "top25_current_bulletin.json")
 GITHUB_REPOSITORY = os.getenv("GITHUB_REPOSITORY", "")
 RELEASE_TAG = os.getenv("RELEASE_TAG", "latest-bulletin")
 
@@ -111,21 +112,12 @@ def _headline_key(title):
     return " ".join(sorted(set(tokens))[:8])
 
 
-def extract_aired_headlines():
-    if not os.path.exists(USED_JSON_PATH):
-        return []
-    try:
-        with open(USED_JSON_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except Exception as exc:
-        print(f"Warning: could not parse {USED_JSON_PATH}: {exc}")
-        return []
-
+def _parse_titles_from_json_data(data, limit=25, deduplicate=True):
     items = []
     if isinstance(data, list):
         items = data
     elif isinstance(data, dict):
-        for key in ("latest", "stories", "items", "articles", "used", "bulletins"):
+        for key in ("cards", "flash_news", "top25", "latest", "stories", "items", "articles", "used", "bulletins"):
             if isinstance(data.get(key), list):
                 items = data[key]
                 break
@@ -142,19 +134,55 @@ def extract_aired_headlines():
         if isinstance(entry, str):
             raw_t = entry
         elif isinstance(entry, dict):
-            raw_t = entry.get("title") or entry.get("headline") or ""
+            raw_t = (
+                entry.get("title")
+                or entry.get("headline")
+                or entry.get("card_title")
+                or entry.get("flash_headline")
+                or ""
+            )
         else:
             raw_t = ""
         t = _sanitize_headline(raw_t)
         if not t or t in titles:
             continue
-        h_key = _headline_key(t)
-        if h_key and h_key in seen_keys:
-            continue
-        if h_key:
-            seen_keys.add(h_key)
+        if deduplicate:
+            h_key = _headline_key(t)
+            if h_key and h_key in seen_keys:
+                continue
+            if h_key:
+                seen_keys.add(h_key)
         titles.append(t)
-    return titles[:25]
+        if len(titles) >= limit:
+            break
+    return titles
+
+
+def extract_aired_headlines():
+    # Primary source: exact 25 flash news cards / stories rendered into the current bulletin video.
+    if BULLETIN_CARDS_JSON_PATH and os.path.exists(BULLETIN_CARDS_JSON_PATH):
+        try:
+            with open(BULLETIN_CARDS_JSON_PATH, "r", encoding="utf-8") as f:
+                card_data = json.load(f)
+            card_titles = _parse_titles_from_json_data(card_data, limit=25, deduplicate=False)
+            if card_titles:
+                print(f"Using {len(card_titles)} headlines from {BULLETIN_CARDS_JSON_PATH}")
+                return card_titles[:25]
+        except Exception as exc:
+            print(f"Warning: could not parse {BULLETIN_CARDS_JSON_PATH}: {exc}")
+
+    # Fallback source if BULLETIN_CARDS_JSON_PATH is not yet generated.
+    if not os.path.exists(USED_JSON_PATH):
+        return []
+    try:
+        with open(USED_JSON_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as exc:
+        print(f"Warning: could not parse {USED_JSON_PATH}: {exc}")
+        return []
+
+    print(f"Falling back to headlines from {USED_JSON_PATH}")
+    return _parse_titles_from_json_data(data, limit=25, deduplicate=True)
 
 
 def build_viral_copy():
