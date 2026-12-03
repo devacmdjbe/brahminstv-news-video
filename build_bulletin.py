@@ -32,6 +32,7 @@ TARGET_MAX_ITEMS = 25          # Non-rigid target: airs fewer if fewer fresh sto
 TARGET_MAX_SECONDS = 165.0     # Strict 2m 45s cap for Shorts / Reels
 DEDUP_LOOKBACK_HOURS = 36
 MAX_STORY_AGE_HOURS = float(os.environ.get("MAX_STORY_AGE_HOURS", "5"))
+FALLBACK_STORY_AGE_HOURS = float(os.environ.get("FALLBACK_STORY_AGE_HOURS", "24"))
 SEGMENT_TAIL_PAD_SEC = 0.55    # Clean pause after narration so audio never bleeds across cuts
 OPENING_PAUSE_SEC = 1.10       # Clear pause after opening line before Story 01 begins
 CLOSING_SPOKEN_TEXT = (
@@ -543,6 +544,41 @@ def _resolve_top50_or_archive_url() -> str:
     return urllib.parse.urlunparse(parsed._replace(query=new_query))
 
 
+def _collect_unseen_candidates(
+    raw_rows: List[Dict[str, Any]],
+    used_set: Set[str],
+    max_age_hours: float,
+) -> List[Dict[str, Any]]:
+    fresh_unseen: List[Dict[str, Any]] = []
+    seen_in_run: Set[str] = set()
+    seen_token_sets: List[Set[str]] = []
+    seen_images: Set[str] = set()
+
+    for r in raw_rows:
+        norm = _normalize_row(r)
+        if not norm:
+            continue
+        fp = _story_fingerprint(norm["title"])
+        if fp in seen_in_run or fp in used_set:
+            continue
+        age = _age_hours(norm)
+        if age is not None and age > max_age_hours:
+            continue
+        if _is_near_duplicate(norm["title"], seen_token_sets):
+            continue
+        item_copy = dict(norm)
+        if item_copy["image_url"] and item_copy["image_url"] in seen_images:
+            item_copy["image_url"] = ""
+
+        seen_in_run.add(fp)
+        seen_token_sets.append(_topic_tokens(item_copy["title"]))
+        if item_copy["image_url"]:
+            seen_images.add(item_copy["image_url"])
+        fresh_unseen.append(item_copy)
+
+    return fresh_unseen
+
+
 def fetch_fresh_between_bulletins(
     target_limit: int = TARGET_MAX_ITEMS,
     used_fps: Optional[Set[str]] = None,
@@ -581,32 +617,14 @@ def fetch_fresh_between_bulletins(
             except Exception as e:
                 print(f"[WARN] Top 50 / Archive fetch failed ({feed_url}): {e}")
 
-    fresh_unseen: List[Dict[str, Any]] = []
-    seen_in_run: Set[str] = set()
-    seen_token_sets: List[Set[str]] = []
-    seen_images: Set[str] = set()
+    effective_age_hours = MAX_STORY_AGE_HOURS
+    fresh_unseen = _collect_unseen_candidates(raw_rows, used_set, effective_age_hours)
 
-    for r in raw_rows:
-        norm = _normalize_row(r)
-        if not norm:
-            continue
-        fp = _story_fingerprint(norm["title"])
-        if fp in seen_in_run or fp in used_set:
-            continue
-        age = _age_hours(norm)
-        if age is not None and age > MAX_STORY_AGE_HOURS:
-            continue
-        if _is_near_duplicate(norm["title"], seen_token_sets):
-            print(f"[SKIP] Filtered near-duplicate story: {norm['title']}")
-            continue
-        if norm["image_url"] and norm["image_url"] in seen_images:
-            norm["image_url"] = ""
-
-        seen_in_run.add(fp)
-        seen_token_sets.append(_topic_tokens(norm["title"]))
-        if norm["image_url"]:
-            seen_images.add(norm["image_url"])
-        fresh_unseen.append(norm)
+    if not fresh_unseen and FALLBACK_STORY_AGE_HOURS > MAX_STORY_AGE_HOURS:
+        effective_age_hours = FALLBACK_STORY_AGE_HOURS
+        fresh_unseen = _collect_unseen_candidates(raw_rows, used_set, effective_age_hours)
+        if fresh_unseen:
+            print(f"[INFO] Expanded age window to {effective_age_hours:.1f}h to find fresh unseen stories")
 
     scored = sorted(
         [(_viral_score(it, start_h, end_h, idx), idx, it) for idx, it in enumerate(fresh_unseen)],
@@ -616,7 +634,7 @@ def fetch_fresh_between_bulletins(
 
     print(
         f"[INFO] Source: {source_used or 'NONE'} | Raw: {len(raw_rows)} | "
-        f"MaxAge: {MAX_STORY_AGE_HOURS}h | Fresh unseen in window: {len(fresh_unseen)} | "
+        f"MaxAge: {effective_age_hours:.1f}h | Fresh unseen in window: {len(fresh_unseen)} | "
         f"Window: {slot_label} | Candidates: {len(selected)}"
     )
     return [{"title": it["title"], "summary": it["summary"], "image_url": it["image_url"]} for it in selected]
@@ -1038,7 +1056,7 @@ def main() -> None:
 
     if not candidates:
         raise RuntimeError(
-            f"No fresh un-aired news items found within {MAX_STORY_AGE_HOURS}h window."
+            f"No fresh un-aired news items found within {FALLBACK_STORY_AGE_HOURS}h window."
         )
 
     output_path = os.environ.get("OUTPUT_MP4_PATH", "top25-latest.mp4")
