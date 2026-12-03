@@ -39,6 +39,7 @@ CLOSING_SPOKEN_TEXT = (
     "Stay tuned for more updates."
 )
 CLOSING_HEADLINE_TEXT = "Brahmins TV — Unbowed. Unafraid."
+BULLETIN_CARDS_JSON_PATH = os.environ.get("BULLETIN_CARDS_JSON_PATH", "top25_current_bulletin.json")
 
 TEMPLATE_PATH = os.environ.get("STUDIO_TEMPLATE_PATH", "assets/studio_template_9x16.png")
 
@@ -327,6 +328,30 @@ def save_used_fingerprints(selected_items: List[Dict[str, str]], prior_entries: 
             json.dump(out_list, f, ensure_ascii=False, indent=2)
     except Exception as e:
         print(f"[WARN] Could not write {out_path}: {e}")
+
+
+def save_current_bulletin_cards(aired_items: List[Dict[str, str]]) -> None:
+    if not BULLETIN_CARDS_JSON_PATH:
+        return
+    payload = {
+        "generated_at": _get_ist_now().isoformat(),
+        "count": len(aired_items),
+        "cards": [
+            {
+                "position": idx + 1,
+                "title": it.get("title", ""),
+                "summary": it.get("summary", ""),
+                "image_url": it.get("image_url", ""),
+            }
+            for idx, it in enumerate(aired_items)
+        ],
+    }
+    try:
+        with open(BULLETIN_CARDS_JSON_PATH, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        print(f"[INFO] Saved {len(aired_items)} aired bulletin cards to {BULLETIN_CARDS_JSON_PATH}")
+    except Exception as e:
+        print(f"[WARN] Could not write {BULLETIN_CARDS_JSON_PATH}: {e}")
 
 
 def _resolve_time_window() -> Tuple[int, int, str]:
@@ -1147,6 +1172,7 @@ def main() -> None:
         wav_segments.append(closing_wav)
 
         assemble_master_bulletin(video_segments, wav_segments, output_path, tmpdir)
+        save_current_bulletin_cards(aired_items)
         save_used_fingerprints(aired_items, prior_entries)
         final_dur = probe_duration_seconds(output_path)
         size_mb = os.path.getsize(output_path) / (1024 * 1024) if os.path.exists(output_path) else 0.0
