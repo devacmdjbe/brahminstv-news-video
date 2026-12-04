@@ -64,6 +64,11 @@ jobs:
           LINKEDIN_ACCESS_TOKEN: ${{ secrets.LINKEDIN_ACCESS_TOKEN }}
           LINKEDIN_ORG_URN: ${{ secrets.LINKEDIN_ORG_URN }}
           LINKEDIN_VERSION: ${{ secrets.LINKEDIN_VERSION }}
+          BGP_Main_Company_Id: ${{ vars.BGP_Main_Company_Id }}
+          Unite_Hindus_Company_Id: ${{ vars.Unite_Hindus_Company_Id }}
+          DJP_Main_Company_Id: ${{ vars.DJP_Main_Company_Id }}
+          DJP_Premium_Placements_Company_Id: ${{ vars.DJP_Premium_Placements_Company_Id }}
+          DJP_Live_Vacancies_Company_Id: ${{ vars.DJP_Live_Vacancies_Company_Id }}
           YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
           YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
           YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
