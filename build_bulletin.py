@@ -32,7 +32,7 @@ TARGET_MAX_ITEMS = 25          # Non-rigid target: airs fewer if fewer fresh sto
 TARGET_MAX_SECONDS = 165.0     # Strict 2m 45s cap for Shorts / Reels
 DEDUP_LOOKBACK_HOURS = 36
 MAX_STORY_AGE_HOURS = float(os.environ.get("MAX_STORY_AGE_HOURS", "5"))
-FALLBACK_STORY_AGE_HOURS = float(os.environ.get("FALLBACK_STORY_AGE_HOURS", "24"))
+FALLBACK_AGE_STEPS_HOURS: Tuple[float, ...] = (24.0, 72.0)
 SEGMENT_TAIL_PAD_SEC = 0.55    # Clean pause after narration so audio never bleeds across cuts
 OPENING_PAUSE_SEC = 1.10       # Clear pause after opening line before Story 01 begins
 CLOSING_SPOKEN_TEXT = (
@@ -548,6 +548,7 @@ def _collect_unseen_candidates(
     raw_rows: List[Dict[str, Any]],
     used_set: Set[str],
     max_age_hours: float,
+    ignore_used: bool = False,
 ) -> List[Dict[str, Any]]:
     fresh_unseen: List[Dict[str, Any]] = []
     seen_in_run: Set[str] = set()
@@ -559,7 +560,7 @@ def _collect_unseen_candidates(
         if not norm:
             continue
         fp = _story_fingerprint(norm["title"])
-        if fp in seen_in_run or fp in used_set:
+        if fp in seen_in_run or (not ignore_used and fp in used_set):
             continue
         age = _age_hours(norm)
         if age is not None and age > max_age_hours:
@@ -617,14 +618,23 @@ def fetch_fresh_between_bulletins(
             except Exception as e:
                 print(f"[WARN] Top 50 / Archive fetch failed ({feed_url}): {e}")
 
-    effective_age_hours = MAX_STORY_AGE_HOURS
-    fresh_unseen = _collect_unseen_candidates(raw_rows, used_set, effective_age_hours)
+    age_windows = [MAX_STORY_AGE_HOURS] + [
+        step for step in FALLBACK_AGE_STEPS_HOURS if step > MAX_STORY_AGE_HOURS
+    ]
+    effective_age_hours = age_windows[-1]
+    fresh_unseen: List[Dict[str, Any]] = []
 
-    if not fresh_unseen and FALLBACK_STORY_AGE_HOURS > MAX_STORY_AGE_HOURS:
-        effective_age_hours = FALLBACK_STORY_AGE_HOURS
-        fresh_unseen = _collect_unseen_candidates(raw_rows, used_set, effective_age_hours)
+    for window_h in age_windows:
+        effective_age_hours = window_h
+        fresh_unseen = _collect_unseen_candidates(raw_rows, used_set, window_h, ignore_used=False)
         if fresh_unseen:
-            print(f"[INFO] Expanded age window to {effective_age_hours:.1f}h to find fresh unseen stories")
+            if window_h > MAX_STORY_AGE_HOURS:
+                print(f"[INFO] Expanded age window to {window_h:.1f}h to find fresh unseen stories")
+            break
+
+    if not fresh_unseen and raw_rows:
+        print("[INFO] No unseen items in lookback; falling back to top archive stories")
+        fresh_unseen = _collect_unseen_candidates(raw_rows, used_set, 168.0, ignore_used=True)
 
     scored = sorted(
         [(_viral_score(it, start_h, end_h, idx), idx, it) for idx, it in enumerate(fresh_unseen)],
@@ -1056,7 +1066,7 @@ def main() -> None:
 
     if not candidates:
         raise RuntimeError(
-            f"No fresh un-aired news items found within {FALLBACK_STORY_AGE_HOURS}h window."
+            "No usable news items found in archive feed."
         )
 
     output_path = os.environ.get("OUTPUT_MP4_PATH", "top25-latest.mp4")
