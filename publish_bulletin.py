@@ -249,6 +249,70 @@ def escape_linkedin_little_text(text):
     return out[:2900]
 
 
+def normalize_org_urn(val):
+    s = str(val or "").strip()
+    if not s:
+        return ""
+    return s if s.startswith("urn:li:organization:") else f"urn:li:organization:{s}"
+
+
+def get_target_linkedin_pages(primary_org_urn):
+    candidates = [
+        ("BGP_Main", os.getenv("BGP_Main_Company_Id") or os.getenv("BGP_MAIN_COMPANY_ID")),
+        ("Unite_Hindus", os.getenv("Unite_Hindus_Company_Id") or os.getenv("UNITE_HINDUS_COMPANY_ID")),
+        ("DJP_Main", os.getenv("DJP_Main_Company_Id") or os.getenv("DJP_MAIN_COMPANY_ID")),
+        ("DJP_Premium_Placements", os.getenv("DJP_Premium_Placements_Company_Id") or os.getenv("DJP_PREMIUM_PLACEMENTS_COMPANY_ID")),
+        ("DJP_Live_Vacancies", os.getenv("DJP_Live_Vacancies_Company_Id") or os.getenv("DJP_LIVE_VACANCIES_COMPANY_ID")),
+    ]
+    seen = {primary_org_urn}
+    targets = []
+    for name, raw_urn in candidates:
+        urn = normalize_org_urn(raw_urn)
+        if urn and urn not in seen:
+            seen.add(urn)
+            targets.append((name, urn))
+    return targets
+
+
+def reshare_linkedin_post_to_pages(headers, primary_org_urn, post_urn):
+    if not post_urn or not (post_urn.startswith("urn:li:share:") or post_urn.startswith("urn:li:ugcPost:")):
+        print(f"LinkedIn reshare skipped: unexpected post URN '{post_urn}'")
+        return
+
+    targets = get_target_linkedin_pages(primary_org_urn)
+    if not targets:
+        print("LinkedIn reshare skipped: no extra target company IDs configured")
+        return
+
+    for page_name, target_urn in targets:
+        try:
+            _, res = http_json(
+                "https://api.linkedin.com/rest/posts",
+                method="POST",
+                headers=headers,
+                payload={
+                    "author": target_urn,
+                    "commentary": "",
+                    "visibility": "PUBLIC",
+                    "distribution": {
+                        "feedDistribution": "MAIN_FEED",
+                        "targetEntities": [],
+                        "thirdPartyDistributionChannels": [],
+                    },
+                    "reshareContext": {
+                        "parent": post_urn,
+                        "root": post_urn,
+                    },
+                    "lifecycleState": "PUBLISHED",
+                    "isReshareDisabledByAuthor": False,
+                },
+            )
+            reshare_id = res.get("id") or "OK"
+            print(f"LinkedIn Reshare published to {page_name} ({target_urn}): {reshare_id}")
+        except Exception as exc:
+            print(f"LinkedIn Reshare failed for {page_name} ({target_urn}): {exc}")
+
+
 def publish_facebook_video(viral_title, full_caption):
     page_id = os.getenv("FACEBOOK_PAGE_ID", "").strip()
     token = os.getenv("FACEBOOK_PAGE_ACCESS_TOKEN", "").strip()
@@ -357,7 +421,7 @@ def publish_instagram_reel(full_caption):
 
 def publish_linkedin_video(viral_title, full_caption):
     token = os.getenv("LINKEDIN_ACCESS_TOKEN", "").strip()
-    org_urn = os.getenv("LINKEDIN_ORG_URN", "").strip()
+    org_urn = normalize_org_urn(os.getenv("LINKEDIN_ORG_URN", ""))
     li_version = os.getenv("LINKEDIN_VERSION", "").strip()
     if not token or not org_urn or not li_version:
         print("LinkedIn skipped: missing LINKEDIN_ACCESS_TOKEN, LINKEDIN_ORG_URN, or LINKEDIN_VERSION")
@@ -457,6 +521,10 @@ def publish_linkedin_video(viral_title, full_caption):
         },
     )
     print("LinkedIn Video published:", post_res)
+
+    created_post_urn = post_res.get("id") or post_res.get("urn") or ""
+    if created_post_urn:
+        reshare_linkedin_post_to_pages(headers, org_urn, created_post_urn)
 
 
 def publish_youtube_video(viral_title, full_caption):
