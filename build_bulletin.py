@@ -549,11 +549,14 @@ def _collect_unseen_candidates(
     used_set: Set[str],
     max_age_hours: float,
     ignore_used: bool = False,
+    seed_fps: Optional[Set[str]] = None,
+    seed_token_sets: Optional[List[Set[str]]] = None,
+    seed_images: Optional[Set[str]] = None,
 ) -> List[Dict[str, Any]]:
     fresh_unseen: List[Dict[str, Any]] = []
-    seen_in_run: Set[str] = set()
-    seen_token_sets: List[Set[str]] = []
-    seen_images: Set[str] = set()
+    seen_in_run: Set[str] = set(seed_fps or set())
+    seen_token_sets: List[Set[str]] = list(seed_token_sets or [])
+    seen_images: Set[str] = set(seed_images or set())
 
     for r in raw_rows:
         norm = _normalize_row(r)
@@ -621,30 +624,67 @@ def fetch_fresh_between_bulletins(
     age_windows = [MAX_STORY_AGE_HOURS] + [
         step for step in FALLBACK_AGE_STEPS_HOURS if step > MAX_STORY_AGE_HOURS
     ]
-    effective_age_hours = age_windows[-1]
-    fresh_unseen: List[Dict[str, Any]] = []
+    effective_age_hours = age_windows[0]
+    collected: List[Dict[str, Any]] = []
+    seen_fps: Set[str] = set()
+    seen_tokens: List[Set[str]] = []
+    seen_imgs: Set[str] = set()
 
     for window_h in age_windows:
         effective_age_hours = window_h
-        fresh_unseen = _collect_unseen_candidates(raw_rows, used_set, window_h, ignore_used=False)
-        if fresh_unseen:
-            if window_h > MAX_STORY_AGE_HOURS:
-                print(f"[INFO] Expanded age window to {window_h:.1f}h to find fresh unseen stories")
+        batch = _collect_unseen_candidates(
+            raw_rows,
+            used_set,
+            window_h,
+            ignore_used=False,
+            seed_fps=seen_fps,
+            seed_token_sets=seen_tokens,
+            seed_images=seen_imgs,
+        )
+        for it in batch:
+            fp = _story_fingerprint(it["title"])
+            if fp not in seen_fps:
+                seen_fps.add(fp)
+                seen_tokens.append(_topic_tokens(it["title"]))
+                if it["image_url"]:
+                    seen_imgs.add(it["image_url"])
+                collected.append(it)
+        if len(collected) >= target_limit:
             break
+        if window_h > MAX_STORY_AGE_HOURS and batch:
+            print(f"[INFO] Expanded age window to {window_h:.1f}h ({len(collected)}/{target_limit} unseen stories)")
 
-    if not fresh_unseen and raw_rows:
-        print("[INFO] No unseen items in lookback; falling back to top archive stories")
-        fresh_unseen = _collect_unseen_candidates(raw_rows, used_set, 168.0, ignore_used=True)
+    if len(collected) < target_limit and raw_rows:
+        print("[INFO] Topping up unseen pool from top archive stories")
+        extra = _collect_unseen_candidates(
+            raw_rows,
+            used_set,
+            168.0,
+            ignore_used=True,
+            seed_fps=seen_fps,
+            seed_token_sets=seen_tokens,
+            seed_images=seen_imgs,
+        )
+        for it in extra:
+            fp = _story_fingerprint(it["title"])
+            if fp not in seen_fps:
+                seen_fps.add(fp)
+                seen_tokens.append(_topic_tokens(it["title"]))
+                if it["image_url"]:
+                    seen_imgs.add(it["image_url"])
+                collected.append(it)
+            if len(collected) >= target_limit * 2:
+                break
 
     scored = sorted(
-        [(_viral_score(it, start_h, end_h, idx), idx, it) for idx, it in enumerate(fresh_unseen)],
+        [(_viral_score(it, start_h, end_h, idx), idx, it) for idx, it in enumerate(collected)],
         key=lambda t: (-t[0], t[1]),
     )
     selected = [t[2] for t in scored[:target_limit]]
 
     print(
         f"[INFO] Source: {source_used or 'NONE'} | Raw: {len(raw_rows)} | "
-        f"MaxAge: {effective_age_hours:.1f}h | Fresh unseen in window: {len(fresh_unseen)} | "
+        f"MaxAge: {effective_age_hours:.1f}h | Fresh unseen pool: {len(collected)} | "
         f"Window: {slot_label} | Candidates: {len(selected)}"
     )
     return [{"title": it["title"], "summary": it["summary"], "image_url": it["image_url"]} for it in selected]
