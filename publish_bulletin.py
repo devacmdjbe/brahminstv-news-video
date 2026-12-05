@@ -226,7 +226,7 @@ def build_viral_copy():
     return viral_title, full_caption
 
 
-def http_json(url, method="GET", headers=None, payload=None, timeout=60):
+def http_json(url, method="GET", headers=None, payload=None, timeout=60, return_headers=False):
     req_headers = dict(headers or {})
     body_bytes = None
     if payload is not None:
@@ -236,7 +236,11 @@ def http_json(url, method="GET", headers=None, payload=None, timeout=60):
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
-            return resp.status, (json.loads(raw) if raw.strip() else {})
+            parsed = json.loads(raw) if raw.strip() else {}
+            if return_headers:
+                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                return resp.status, parsed, resp_headers
+            return resp.status, parsed
     except urllib.error.HTTPError as err:
         raw = err.read().decode("utf-8", errors="replace")
         raise RuntimeError(f"HTTP {err.code} on {url}: {raw[:400]}")
@@ -286,7 +290,7 @@ def reshare_linkedin_post_to_pages(headers, primary_org_urn, post_urn):
 
     for page_name, target_urn in targets:
         try:
-            _, res = http_json(
+            _, res, res_headers = http_json(
                 "https://api.linkedin.com/rest/posts",
                 method="POST",
                 headers=headers,
@@ -306,8 +310,9 @@ def reshare_linkedin_post_to_pages(headers, primary_org_urn, post_urn):
                     "lifecycleState": "PUBLISHED",
                     "isReshareDisabledByAuthor": False,
                 },
+                return_headers=True,
             )
-            reshare_id = res.get("id") or "OK"
+            reshare_id = res_headers.get("x-restli-id") or res.get("id") or "OK"
             print(f"LinkedIn Reshare published to {page_name} ({target_urn}): {reshare_id}")
         except Exception as exc:
             print(f"LinkedIn Reshare failed for {page_name} ({target_urn}): {exc}")
@@ -497,7 +502,7 @@ def publish_linkedin_video(viral_title, full_caption):
         if vid_status.get("status") == "PROCESSING_FAILED":
             raise RuntimeError(f"LinkedIn video processing failed: {vid_status}")
 
-    _, post_res = http_json(
+    _, post_res, post_headers = http_json(
         "https://api.linkedin.com/rest/posts",
         method="POST",
         headers=headers,
@@ -519,12 +524,20 @@ def publish_linkedin_video(viral_title, full_caption):
             "lifecycleState": "PUBLISHED",
             "isReshareDisabledByAuthor": False,
         },
+        return_headers=True,
     )
-    print("LinkedIn Video published:", post_res)
+    created_post_urn = (
+        post_headers.get("x-restli-id")
+        or post_res.get("id")
+        or post_res.get("urn")
+        or ""
+    )
+    print("LinkedIn Video published:", created_post_urn or post_res)
 
-    created_post_urn = post_res.get("id") or post_res.get("urn") or ""
     if created_post_urn:
         reshare_linkedin_post_to_pages(headers, org_urn, created_post_urn)
+    else:
+        print("LinkedIn reshare skipped: could not read x-restli-id header from LinkedIn response")
 
 
 def publish_youtube_video(viral_title, full_caption):
