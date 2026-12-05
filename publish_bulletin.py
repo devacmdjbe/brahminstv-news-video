@@ -342,14 +342,27 @@ def reshare_linkedin_post_to_pages(token, rest_headers, primary_org_urn, post_ur
                 print(f"LinkedIn Reshare failed for {page_name} ({target_urn}): {rest_exc}")
 
 
-def publish_facebook_video(viral_title, full_caption):
-    page_id = os.getenv("FACEBOOK_PAGE_ID", "").strip()
-    token = os.getenv("FACEBOOK_PAGE_ACCESS_TOKEN", "").strip()
-    if not page_id or not token:
-        print("Facebook skipped: missing FACEBOOK_PAGE_ID or FACEBOOK_PAGE_ACCESS_TOKEN")
-        return
+def get_target_facebook_video_pages():
+    raw_json = os.getenv("FB_EXTRA_PAGES_JSON", "").strip()
+    if not raw_json:
+        return []
+    parsed = json.loads(raw_json)
+    items = parsed if isinstance(parsed, list) else parsed.get("data", []) if isinstance(parsed, dict) else []
+    targets = []
+    seen = set()
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            continue
+        page_id = str(item.get("pageId") or item.get("id") or "").strip()
+        token = str(item.get("pageToken") or item.get("access_token") or "").strip()
+        name = str(item.get("name") or f"FB_Page_{idx + 1}").strip()
+        if page_id and token and page_id not in seen:
+            seen.add(page_id)
+            targets.append((name, page_id, token))
+    return targets
 
-    file_size = os.path.getsize(MP4_PATH)
+
+def _upload_video_to_single_fb_page(page_name, page_id, token, file_size, viral_title, full_caption):
     start_url = f"https://graph-video.facebook.com/{GRAPH_VERSION}/{page_id}/videos"
     _, start_data = http_json(start_url, method="POST", payload={
         "upload_phase": "start",
@@ -400,7 +413,28 @@ def publish_facebook_video(viral_title, full_caption):
         "published": True,
         "access_token": token,
     })
-    print("Facebook Video published:", finish_data)
+    print(f"Facebook Video published to {page_name} ({page_id}):", finish_data)
+
+
+def publish_facebook_video(viral_title, full_caption):
+    targets = get_target_facebook_video_pages()
+    if not targets:
+        print("Facebook skipped: missing or empty FB_EXTRA_PAGES_JSON")
+        return
+
+    file_size = os.path.getsize(MP4_PATH)
+    errors = []
+    for idx, (page_name, page_id, token) in enumerate(targets):
+        if idx > 0:
+            time.sleep(2)
+        try:
+            _upload_video_to_single_fb_page(page_name, page_id, token, file_size, viral_title, full_caption)
+        except Exception as exc:
+            print(f"Facebook publish failed for {page_name} ({page_id}): {exc}")
+            errors.append(f"{page_name} ({page_id}): {exc}")
+
+    if len(errors) == len(targets):
+        raise RuntimeError("All Facebook video publishes failed: " + " | ".join(errors))
 
 
 def publish_instagram_reel(full_caption):
