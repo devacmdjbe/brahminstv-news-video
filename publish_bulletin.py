@@ -26,18 +26,6 @@ BTV_VOICE_ROTATION = [
     {"slot": "F3", "gender": "female", "voice": "en-IN-KavyaNeural", "rate": "+2%", "pitch": "+1Hz"},
 ]
 
-BTV_BULLETIN_FOOTER = "\n".join([
-    "━━━━━━━━━━━━━━━━━━━━",
-    "",
-    "🕉️ https://BrahminsTV.com – PART OF THE SAIDEV GROUP ECOSYSTEM (SDGC) • Media • Politics • Business • Technology • Employment • Education • Charity 🌐 Explore entire SDGC ecosystem at FundersPro.in",
-    "",
-    "FREE USE / RE-UPLOAD: Feel free to download & re-upload this video on any platform, with the Brahmins TV logo & credit retained.",
-    "",
-    "Brahmins TV – Unbowed. Unafraid.",
-    "",
-    "#BreakingNews #IndiaNews #TamilNadu #TopNews #BrahminsTV #NewsBulletin"
-])
-
 
 def pick_voice_for_slide(slide_index: int, story: dict | None = None) -> dict:
     if not BTV_VOICE_ROTATION:
@@ -220,8 +208,7 @@ def build_viral_copy():
     full_caption = (
         f"{viral_title}\n\n"
         f"{lead_para}{bullet_block}\n\n"
-        f"Watch live & read full news summaries: {watch_url}\n\n"
-        f"{BTV_BULLETIN_FOOTER}"
+        f"Watch live & read full news summaries: {watch_url}"
     )
     return viral_title, full_caption
 
