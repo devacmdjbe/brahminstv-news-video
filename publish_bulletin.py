@@ -278,7 +278,7 @@ def get_target_linkedin_pages(primary_org_urn):
     return targets
 
 
-def reshare_linkedin_post_to_pages(headers, primary_org_urn, post_urn):
+def reshare_linkedin_post_to_pages(token, rest_headers, primary_org_urn, post_urn):
     if not post_urn or not (post_urn.startswith("urn:li:share:") or post_urn.startswith("urn:li:ugcPost:")):
         print(f"LinkedIn reshare skipped: unexpected post URN '{post_urn}'")
         return
@@ -288,34 +288,71 @@ def reshare_linkedin_post_to_pages(headers, primary_org_urn, post_urn):
         print("LinkedIn reshare skipped: no extra target company IDs configured")
         return
 
+    # Give LinkedIn 5 seconds to index the newly published video post before resharing
+    time.sleep(5)
+
+    ugc_headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+        "X-Restli-Protocol-Version": "2.0.0",
+    }
+
     for page_name, target_urn in targets:
         try:
             _, res, res_headers = http_json(
-                "https://api.linkedin.com/rest/posts",
+                "https://api.linkedin.com/v2/ugcPosts",
                 method="POST",
-                headers=headers,
+                headers=ugc_headers,
                 payload={
                     "author": target_urn,
-                    "commentary": "",
-                    "visibility": "PUBLIC",
-                    "distribution": {
-                        "feedDistribution": "MAIN_FEED",
-                        "targetEntities": [],
-                        "thirdPartyDistributionChannels": [],
-                    },
-                    "reshareContext": {
+                    "lifecycleState": "PUBLISHED",
+                    "responseContext": {
                         "parent": post_urn,
                         "root": post_urn,
                     },
-                    "lifecycleState": "PUBLISHED",
-                    "isReshareDisabledByAuthor": False,
+                    "specificContent": {
+                        "com.linkedin.ugc.ShareContent": {
+                            "shareMediaCategory": "NONE",
+                            "shareCommentary": {"text": ""},
+                        }
+                    },
+                    "visibility": {
+                        "com.linkedin.ugc.MemberNetworkVisibility": "PUBLIC"
+                    },
                 },
                 return_headers=True,
             )
-            reshare_id = res_headers.get("x-restli-id") or res.get("id") or "OK"
+            reshare_id = res.get("id") or res_headers.get("x-restli-id") or "OK"
             print(f"LinkedIn Reshare published to {page_name} ({target_urn}): {reshare_id}")
-        except Exception as exc:
-            print(f"LinkedIn Reshare failed for {page_name} ({target_urn}): {exc}")
+        except Exception as ugc_exc:
+            print(f"LinkedIn ugcPosts reshare failed for {page_name}, trying /rest/posts fallback: {ugc_exc}")
+            try:
+                _, res2, res2_headers = http_json(
+                    "https://api.linkedin.com/rest/posts",
+                    method="POST",
+                    headers=rest_headers,
+                    payload={
+                        "author": target_urn,
+                        "commentary": "",
+                        "visibility": "PUBLIC",
+                        "distribution": {
+                            "feedDistribution": "MAIN_FEED",
+                            "targetEntities": [],
+                            "thirdPartyDistributionChannels": [],
+                        },
+                        "reshareContext": {
+                            "parent": post_urn,
+                            "root": post_urn,
+                        },
+                        "lifecycleState": "PUBLISHED",
+                        "isReshareDisabledByAuthor": False,
+                    },
+                    return_headers=True,
+                )
+                reshare_id2 = res2_headers.get("x-restli-id") or res2.get("id") or "OK"
+                print(f"LinkedIn REST Reshare published to {page_name} ({target_urn}): {reshare_id2}")
+            except Exception as rest_exc:
+                print(f"LinkedIn Reshare failed for {page_name} ({target_urn}): {rest_exc}")
 
 
 def publish_facebook_video(viral_title, full_caption):
@@ -535,7 +572,7 @@ def publish_linkedin_video(viral_title, full_caption):
     print("LinkedIn Video published:", created_post_urn or post_res)
 
     if created_post_urn:
-        reshare_linkedin_post_to_pages(headers, org_urn, created_post_urn)
+        reshare_linkedin_post_to_pages(token, headers, org_urn, created_post_urn)
     else:
         print("LinkedIn reshare skipped: could not read x-restli-id header from LinkedIn response")
 
