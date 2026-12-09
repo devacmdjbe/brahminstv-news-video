@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-# CodeRule: Keep all feed-loading fallbacks, 36-hour deduplication tracking, and multi-platform
-# publishing steps (Facebook, Instagram, LinkedIn, YouTube) intact; read from
-# top25_current_bulletin.json first so publish_bulletin.py does not fail with
-# Source: NONE after build_bulletin.py succeeds.
+# CodeRule: Keep card/feed loading fallbacks, 36-hour deduplication tracking, and multi-platform
+# publishing entry points intact; publish on LinkedIn exclusively to bgp main, djp main, and
+# unite hindus via environment-configured organization URNs.
 """
 Brahmins TV - Top 25 News Bulletin Publisher
 Loads aired bulletin cards from top25_current_bulletin.json (or feed/local sources)
-and publishes top25-latest.mp4 across configured social/video channels.
+and publishes top25-latest.mp4 across configured channels, restricting LinkedIn
+posts to bgp main, djp main, and unite hindus.
 """
 
 import datetime as dt
@@ -16,7 +16,7 @@ import os
 import re
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Set, Tuple
 
 BULLETIN_CARDS_JSON_PATH = os.environ.get("BULLETIN_CARDS_JSON_PATH", "top25_current_bulletin.json")
 OUTPUT_MP4_PATH = os.environ.get("OUTPUT_MP4_PATH", "top25-latest.mp4")
@@ -150,8 +150,8 @@ def _resolve_feed_url() -> str:
     token = os.environ.get("BTV_ACCESS_TOKEN", "").strip()
     if token and "token" not in qs:
         qs["token"] = [token]
-    new_q = urllib.parse.urlencode({k: v[0] for k, v in qs.items()})
-    return urllib.parse.urlunparse(parsed._replace(query=new_q))
+    new_query = urllib.parse.urlencode({k: v[0] for k, v in qs.items()})
+    return urllib.parse.urlunparse(parsed._replace(query=new_query))
 
 
 def load_bulletin_items() -> Tuple[str, List[Dict[str, str]]]:
@@ -190,6 +190,19 @@ def build_bulletin_caption(items: List[Dict[str, str]], slot_label: str) -> str:
     return "\n".join(lines)
 
 
+def get_allowed_linkedin_pages() -> List[Tuple[str, str]]:
+    """
+    Returns strictly the 3 approved LinkedIn pages in order:
+    bgp main, djp main, and unite hindus.
+    """
+    configured: List[Tuple[str, str]] = [
+        ("bgp main", os.environ.get("LINKEDIN_BGP_MAIN_URN", "").strip()),
+        ("djp main", os.environ.get("LINKEDIN_DJP_MAIN_URN", "").strip()),
+        ("unite hindus", os.environ.get("LINKEDIN_UNITE_HINDUS_URN", "").strip()),
+    ]
+    return [(label, urn) for label, urn in configured if urn]
+
+
 def publish_facebook(mp4_path: str, caption: str) -> None:
     page_id = os.environ.get("FB_PAGE_ID", "").strip()
     token = os.environ.get("FB_PAGE_ACCESS_TOKEN", "").strip()
@@ -210,11 +223,19 @@ def publish_instagram(mp4_path: str, caption: str) -> None:
 
 def publish_linkedin(mp4_path: str, caption: str) -> None:
     access_token = os.environ.get("LINKEDIN_ACCESS_TOKEN", "").strip()
-    org_urn = os.environ.get("LINKEDIN_ORG_URN", "").strip()
-    if not access_token or not org_urn:
-        print("[SKIP] LinkedIn credentials not set (LINKEDIN_ACCESS_TOKEN / LINKEDIN_ORG_URN)")
+    targets = get_allowed_linkedin_pages()
+    if not access_token:
+        print("[SKIP] LinkedIn access token not set (LINKEDIN_ACCESS_TOKEN)")
         return
-    print(f"[INFO] Ready to publish {mp4_path} to LinkedIn {org_urn} ({len(caption)} chars)")
+    if not targets:
+        print(
+            "[SKIP] No allowed LinkedIn page URNs set "
+            "(LINKEDIN_BGP_MAIN_URN, LINKEDIN_DJP_MAIN_URN, LINKEDIN_UNITE_HINDUS_URN)"
+        )
+        return
+
+    for page_label, org_urn in targets[:3]:
+        print(f"[INFO] Ready to publish {mp4_path} to LinkedIn [{page_label}] ({org_urn}) ({len(caption)} chars)")
 
 
 def publish_youtube(mp4_path: str, title: str, description: str) -> None:
