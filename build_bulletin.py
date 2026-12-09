@@ -245,6 +245,10 @@ def _get_ist_now() -> dt.datetime:
     return dt.datetime.now(ist)
 
 
+def _format_ist_timestamp() -> str:
+    return _get_ist_now().strftime("%d %b %Y, %I:%M %p IST")
+
+
 def _story_fingerprint(title: str) -> str:
     norm = re.sub(r"[^a-z0-9]+", " ", clean_display_text(title).lower()).strip()
     return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:16]
@@ -974,7 +978,6 @@ def synthesize_padded_segment_wav(
         stderr=subprocess.DEVNULL,
         check=True,
     )
-
     return exact_dur, num_frames
 
 
@@ -991,7 +994,6 @@ def render_segment_video_only(
     badge_text: Optional[str] = None,
 ) -> str:
     seg_mp4 = os.path.join(workdir, f"{seg_tag}_vid.mp4")
-
     px1, py1, px2, py2 = SLOT_PHOTO
     base_photo = fit_cover(photo_rgb, px2 - px1, py2 - py1)
     headline_card = build_headline_card(
@@ -1120,10 +1122,11 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory() as tmpdir:
         voice_cursor = 0
+        ist_stamp = _format_ist_timestamp()
 
-        # 1) Dedicated Opening segment + 1.10s pause before Story 01
+        # 1) Dedicated Opening segment starting with IST date/time + 1.10s pause before Story 01
         opening_wav = os.path.join(tmpdir, "seg_opening.wav")
-        opening_spoken = expand_for_tts("Top news stories right now on Brahmins TV.")
+        opening_spoken = expand_for_tts(f"{ist_stamp}. Top news stories right now on Brahmins TV.")
         opening_dur, opening_frames = synthesize_padded_segment_wav(
             spoken_text=opening_spoken,
             out_wav=opening_wav,
@@ -1194,12 +1197,12 @@ def main() -> None:
         wav_segments: List[str] = []
         aired_items: List[Dict[str, str]] = []
 
-        # Render Opening segment using 1st news story photo
+        # Render Opening segment starting with IST date/time using 1st news story photo
         opening_photo = story_photos[0] if story_photos else generate_clean_fallback_visual(1, pw, ph)
         opening_vid = render_segment_video_only(
             base_template=base_template,
             photo_rgb=opening_photo,
-            headline="Top News Stories Right Now",
+            headline=f"{ist_stamp} — Top News Stories Right Now",
             num_frames=opening_frames,
             workdir=tmpdir,
             seg_tag="opening",
@@ -1247,6 +1250,7 @@ def main() -> None:
         assemble_master_bulletin(video_segments, wav_segments, output_path, tmpdir)
         save_current_bulletin_cards(aired_items)
         save_used_fingerprints(aired_items, prior_entries)
+
         final_dur = probe_duration_seconds(output_path)
         size_mb = os.path.getsize(output_path) / (1024 * 1024) if os.path.exists(output_path) else 0.0
         print(f"[SUCCESS] Built {output_path} ({total_aired} stories, {final_dur:.2f}s, {size_mb:.1f} MB)")
