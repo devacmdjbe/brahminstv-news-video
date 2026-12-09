@@ -304,7 +304,7 @@ def load_bulletin_items() -> Tuple[str, List[Dict[str, str]]]:
 def build_bulletin_caption(items: List[Dict[str, str]], slot_label: str) -> str:
     ist_str = _get_ist_now().strftime("%d %b %Y, %I:%M %p IST")
     lead_title = _clean_text(items[0]["title"]) if items else slot_label
-    lines = [f"BTV TOP 25 NEWS SHOTS | {ist_str} | {lead_title}", ""]
+    lines = [f"{ist_str} | BTV TOP 25 NEWS SHOTS | {lead_title}", ""]
     for idx, it in enumerate(items[:25], start=1):
         lines.append(f"{idx:02d}. {it['title']}")
     lines.extend(["", "#BrahminsTV #Top25NewsShots #NewsBulletin #IndiaNews"])
@@ -751,7 +751,7 @@ def main() -> None:
     caption = build_bulletin_caption(pool, slot_label)
     ist_date = _get_ist_now().strftime("%d %b %Y, %I:%M %p IST")
     lead_title = _clean_text(pool[0]["title"])[:65]
-    yt_title = f"BTV TOP 25 NEWS SHOTS | {ist_date} | {lead_title}"[:95]
+    yt_title = f"{ist_date} | BTV TOP 25 NEWS SHOTS | {lead_title}"[:95]
 
     publish_facebook(OUTPUT_MP4_PATH, caption)
     publish_instagram(OUTPUT_MP4_PATH, caption)
