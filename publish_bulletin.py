@@ -3,8 +3,9 @@
 # publishing entry points intact; match the exact env variable names in bulletin.yml
 # (FB_EXTRA_PAGES_JSON, INSTAGRAM_USER_ID, INSTAGRAM_ACCESS_TOKEN, RELEASE_TAG, GITHUB_REPOSITORY,
 # LINKEDIN_ACCESS_TOKEN, LINKEDIN_VERSION, BGP_Main_Company_Id, Unite_Hindus_Company_Id,
-# DJP_Main_Company_Id, YOUTUBE_*) and restrict LinkedIn strictly to bgp main, djp main, and
-# unite hindus (never djp_premium_placements or djp_live_vacancies).
+# DJP_Main_Company_Id, YOUTUBE_*), restrict LinkedIn strictly to bgp main, djp main, and
+# unite hindus, omit unsupported lifespanMinutes from LinkedIn initializeUploadRequest, and
+# ignore non-page keys like data/paging in FB_EXTRA_PAGES_JSON.
 """
 Brahmins TV - Top 25 News Bulletin Publisher
 Connects to the existing bulletin.yml environment variables and GitHub Release
@@ -301,37 +302,74 @@ def build_bulletin_caption(items: List[Dict[str, str]], slot_label: str) -> str:
     return "\n".join(lines)
 
 
+def _looks_like_fb_token(tok: str) -> bool:
+    t = _clean_text(tok)
+    if len(t) < 20 or " " in t:
+        return False
+    return re.fullmatch(r"[A-Za-z0-9._-]+", t) is not None
+
+
 def _parse_fb_pages() -> List[Dict[str, str]]:
     pages: List[Dict[str, str]] = []
     seen_ids: Set[str] = set()
+    ignored_keys = {"data", "paging", "error", "summary", "meta"}
 
     raw_json = os.environ.get("FB_EXTRA_PAGES_JSON", "").strip()
     if raw_json:
         try:
             parsed = json.loads(raw_json)
+            entries: List[Dict[str, str]] = []
             if isinstance(parsed, dict):
                 if "pages" in parsed and isinstance(parsed["pages"], list):
-                    parsed = parsed["pages"]
+                    for item in parsed["pages"]:
+                        if isinstance(item, dict):
+                            pid = _clean_text(item.get("page_id") or item.get("id") or item.get("pageId") or "")
+                            tok = _clean_text(
+                                item.get("access_token") or item.get("token") or item.get("page_token") or ""
+                            )
+                            name = _clean_text(item.get("name") or item.get("page_name") or pid)
+                            entries.append({"page_id": pid, "access_token": tok, "name": name})
                 else:
-                    parsed = [{"page_id": k, "access_token": v} for k, v in parsed.items()]
-            if isinstance(parsed, list):
-                for entry in parsed:
-                    if not isinstance(entry, dict):
-                        continue
-                    pid = _clean_text(entry.get("page_id") or entry.get("id") or entry.get("pageId") or "")
-                    tok = _clean_text(
-                        entry.get("access_token") or entry.get("token") or entry.get("page_token") or ""
-                    )
-                    name = _clean_text(entry.get("name") or entry.get("page_name") or pid)
-                    if pid and tok and pid not in seen_ids:
-                        seen_ids.add(pid)
-                        pages.append({"page_id": pid, "access_token": tok, "name": name})
+                    for k, v in parsed.items():
+                        k_clean = _clean_text(k)
+                        if k_clean.lower() in ignored_keys:
+                            continue
+                        if isinstance(v, dict):
+                            pid = _clean_text(v.get("page_id") or v.get("id") or v.get("pageId") or k_clean)
+                            tok = _clean_text(
+                                v.get("access_token") or v.get("token") or v.get("page_token") or ""
+                            )
+                            name = _clean_text(v.get("name") or v.get("page_name") or k_clean)
+                            entries.append({"page_id": pid, "access_token": tok, "name": name})
+                        elif isinstance(v, str):
+                            entries.append({"page_id": k_clean, "access_token": _clean_text(v), "name": k_clean})
+            elif isinstance(parsed, list):
+                for item in parsed:
+                    if isinstance(item, dict):
+                        pid = _clean_text(item.get("page_id") or item.get("id") or item.get("pageId") or "")
+                        tok = _clean_text(
+                            item.get("access_token") or item.get("token") or item.get("page_token") or ""
+                        )
+                        name = _clean_text(item.get("name") or item.get("page_name") or pid)
+                        entries.append({"page_id": pid, "access_token": tok, "name": name})
+
+            for entry in entries:
+                pid = entry.get("page_id", "")
+                tok = entry.get("access_token", "")
+                pname = entry.get("name", pid)
+                if not pid or pid.lower() in ignored_keys:
+                    continue
+                if not _looks_like_fb_token(tok):
+                    continue
+                if pid not in seen_ids:
+                    seen_ids.add(pid)
+                    pages.append({"page_id": pid, "access_token": tok, "name": pname})
         except Exception as e:
             print(f"[WARN] Could not parse FB_EXTRA_PAGES_JSON: {e}")
 
     single_id = _env_ci("FB_PAGE_ID", "FACEBOOK_PAGE_ID")
     single_tok = _env_ci("FB_PAGE_ACCESS_TOKEN", "FACEBOOK_PAGE_ACCESS_TOKEN")
-    if single_id and single_tok and single_id not in seen_ids:
+    if single_id and _looks_like_fb_token(single_tok) and single_id not in seen_ids:
         pages.insert(0, {"page_id": single_id, "access_token": single_tok, "name": "Brahmins TV"})
 
     return pages
@@ -340,7 +378,7 @@ def _parse_fb_pages() -> List[Dict[str, str]]:
 def publish_facebook(mp4_path: str, caption: str) -> None:
     pages = _parse_fb_pages()
     if not pages:
-        print("[SKIP] No Facebook pages configured in FB_EXTRA_PAGES_JSON or FB_PAGE_ID")
+        print("[SKIP] No valid Facebook page tokens found in FB_EXTRA_PAGES_JSON or FB_PAGE_ID")
         return
 
     for pg in pages:
@@ -464,7 +502,6 @@ def _post_linkedin_video_to_org(
                 "owner": org_urn,
                 "fileSizeBytes": file_size,
                 "uploadCaptions": False,
-                "lifespanMinutes": 1440,
             }
         },
         timeout=60,
