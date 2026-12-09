@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-# CodeRule: Keep card/feed loading fallbacks, 36-hour deduplication tracking, and multi-platform
-# publishing entry points intact; match the exact env variable names in bulletin.yml
-# (FB_EXTRA_PAGES_JSON, INSTAGRAM_USER_ID, INSTAGRAM_ACCESS_TOKEN, RELEASE_TAG, GITHUB_REPOSITORY,
-# LINKEDIN_ACCESS_TOKEN, LINKEDIN_VERSION, BGP_Main_Company_Id, Unite_Hindus_Company_Id,
-# DJP_Main_Company_Id, YOUTUBE_*), restrict LinkedIn strictly to bgp main, djp main, and
-# unite hindus (never djp_premium_placements or djp_live_vacancies), and handle LinkedIn
-# 200 initializeUpload responses cleanly even when log masking alters raw JSON text.
+# CodeRule: Triggers for this workflow are dispatched externally from Google Apps Script
+# (do not add or rely on GitHub Actions cron schedules). Keep card/feed loading fallbacks,
+# 36-hour deduplication tracking, and multi-platform publishing entry points intact; match
+# the exact env variable names in bulletin.yml (FB_EXTRA_PAGES_JSON, INSTAGRAM_USER_ID,
+# INSTAGRAM_ACCESS_TOKEN, RELEASE_TAG, GITHUB_REPOSITORY, LINKEDIN_ACCESS_TOKEN,
+# LINKEDIN_VERSION, BGP_Main_Company_Id, Unite_Hindus_Company_Id, DJP_Main_Company_Id,
+# YOUTUBE_*), restrict LinkedIn strictly to bgp main, djp main, and unite hindus (never
+# djp_premium_placements or djp_live_vacancies), and handle LinkedIn 200 initializeUpload
+# responses cleanly even when log masking alters raw JSON text.
 """
 Brahmins TV - Top 25 News Bulletin Publisher
 Connects to the existing bulletin.yml environment variables and GitHub Release
