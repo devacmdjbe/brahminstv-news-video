@@ -4,8 +4,8 @@
 # (FB_EXTRA_PAGES_JSON, INSTAGRAM_USER_ID, INSTAGRAM_ACCESS_TOKEN, RELEASE_TAG, GITHUB_REPOSITORY,
 # LINKEDIN_ACCESS_TOKEN, LINKEDIN_VERSION, BGP_Main_Company_Id, Unite_Hindus_Company_Id,
 # DJP_Main_Company_Id, YOUTUBE_*), restrict LinkedIn strictly to bgp main, djp main, and
-# unite hindus, omit unsupported lifespanMinutes from LinkedIn initializeUploadRequest, and
-# ignore non-page keys like data/paging in FB_EXTRA_PAGES_JSON.
+# unite hindus (never djp_premium_placements or djp_live_vacancies), and handle LinkedIn
+# 200 initializeUpload responses cleanly even when log masking alters raw JSON text.
 """
 Brahmins TV - Top 25 News Bulletin Publisher
 Connects to the existing bulletin.yml environment variables and GitHub Release
@@ -477,6 +477,24 @@ def get_allowed_linkedin_pages() -> List[Tuple[str, str]]:
     return approved
 
 
+def _extract_linkedin_upload_info(init_data: Dict[str, Any], init_raw: str) -> Tuple[str, str]:
+    val = init_data.get("value") if isinstance(init_data.get("value"), dict) else {}
+    upload_url = str(val.get("uploadUrl") or init_data.get("uploadUrl") or "").strip()
+    video_urn = str(val.get("video") or init_data.get("video") or "").strip()
+
+    if not video_urn and init_raw:
+        m_vid = re.search(r"(urn:li:video:[A-Za-z0-9_-]+)", init_raw)
+        if m_vid:
+            video_urn = m_vid.group(1)
+
+    if not upload_url and init_raw:
+        m_url = re.search(r'uploadUrl"\s*:\s*"([^"]+)"', init_raw)
+        if m_url:
+            upload_url = m_url.group(1)
+
+    return upload_url, video_urn
+
+
 def _post_linkedin_video_to_org(
     mp4_path: str,
     org_urn: str,
@@ -506,9 +524,7 @@ def _post_linkedin_video_to_org(
         },
         timeout=60,
     )
-    val = init_data.get("value") if isinstance(init_data.get("value"), dict) else {}
-    upload_url = str(val.get("uploadUrl") or "").strip()
-    video_urn = str(val.get("video") or "").strip()
+    upload_url, video_urn = _extract_linkedin_upload_info(init_data, init_raw)
 
     if not (200 <= init_status < 300 and upload_url and video_urn):
         print(f"[WARN] LinkedIn [{page_label}] initializeUpload failed status={init_status}: {init_raw[:250]}")
