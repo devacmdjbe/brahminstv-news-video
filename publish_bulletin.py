@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 # CodeRule: Keep card/feed loading fallbacks, 36-hour deduplication tracking, and multi-platform
-# publishing entry points intact; restrict LinkedIn publishing strictly to bgp main, djp main,
-# and unite hindus (never djp_premium_placements or djp_live_vacancies) and perform live API uploads.
+# publishing entry points intact; match the exact env variable names in bulletin.yml
+# (FB_EXTRA_PAGES_JSON, INSTAGRAM_USER_ID, INSTAGRAM_ACCESS_TOKEN, RELEASE_TAG, GITHUB_REPOSITORY,
+# LINKEDIN_ACCESS_TOKEN, LINKEDIN_VERSION, BGP_Main_Company_Id, Unite_Hindus_Company_Id,
+# DJP_Main_Company_Id, YOUTUBE_*) and restrict LinkedIn strictly to bgp main, djp main, and
+# unite hindus (never djp_premium_placements or djp_live_vacancies).
 """
 Brahmins TV - Top 25 News Bulletin Publisher
-Loads aired bulletin cards from top25_current_bulletin.json (or NEWS_FEED_URL / local files)
-and publishes top25-latest.mp4 to Facebook, Instagram, LinkedIn (bgp main, djp main,
-unite hindus only), and YouTube.
+Connects to the existing bulletin.yml environment variables and GitHub Release
+asset URL, publishing top25-latest.mp4 to Facebook (FB_EXTRA_PAGES_JSON),
+Instagram Reels, LinkedIn (bgp main, djp main, unite hindus only), and YouTube.
 """
 
 import datetime as dt
@@ -15,6 +18,7 @@ import json
 import mimetypes
 import os
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -23,7 +27,10 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 BULLETIN_CARDS_JSON_PATH = os.environ.get("BULLETIN_CARDS_JSON_PATH", "top25_current_bulletin.json")
 OUTPUT_MP4_PATH = os.environ.get("OUTPUT_MP4_PATH", "top25-latest.mp4")
-USED_BULLETINS_FILE = os.environ.get("USED_BULLETINS_FILE", "used_bulletins.json")
+USED_BULLETINS_FILE = (
+    os.environ.get("USED_JSON_PATH", "").strip()
+    or os.environ.get("USED_BULLETINS_FILE", "used_bulletins.json")
+)
 DEDUP_LOOKBACK_HOURS = 36
 
 LOCAL_SOURCE_CANDIDATES = [
@@ -64,6 +71,19 @@ def _story_fingerprint(title: str) -> str:
     return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:16]
 
 
+def _env_ci(*names: str) -> str:
+    """Case-insensitive environment lookup so mixed-case and upper-case secrets both resolve."""
+    lower_map = {k.lower(): v for k, v in os.environ.items()}
+    for name in names:
+        direct = os.environ.get(name, "").strip()
+        if direct:
+            return direct
+        ci = lower_map.get(name.lower(), "").strip()
+        if ci:
+            return ci
+    return ""
+
+
 def _normalize_org_urn(raw_val: str) -> str:
     val = _clean_text(raw_val)
     if not val:
@@ -72,6 +92,18 @@ def _normalize_org_urn(raw_val: str) -> str:
         return val
     digits = re.sub(r"\D+", "", val)
     return f"urn:li:organization:{digits}" if digits else ""
+
+
+def _get_public_release_video_url() -> str:
+    explicit = os.environ.get("BULLETIN_VIDEO_URL", "").strip()
+    if explicit:
+        return explicit
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    tag = os.environ.get("RELEASE_TAG", "latest-bulletin").strip()
+    mp4_name = os.path.basename(OUTPUT_MP4_PATH)
+    if repo and tag and mp4_name:
+        return f"https://github.com/{repo}/releases/download/{tag}/{urllib.parse.quote(mp4_name)}"
+    return ""
 
 
 def _http_json(
@@ -262,69 +294,89 @@ def load_bulletin_items() -> Tuple[str, List[Dict[str, str]]]:
 
 def build_bulletin_caption(items: List[Dict[str, str]], slot_label: str) -> str:
     ist_str = _get_ist_now().strftime("%d %b %Y, %I:%M %p IST")
-    lines = [f"Brahmins TV — {slot_label} ({ist_str})", ""]
+    lines = [f"BTV TOP 25 NEWS SHOTS | {slot_label} ({ist_str})", ""]
     for idx, it in enumerate(items[:25], start=1):
         lines.append(f"{idx:02d}. {it['title']}")
-    lines.extend(["", "#BrahminsTV #Top25News #NewsBulletin #IndiaNews"])
+    lines.extend(["", "#BrahminsTV #Top25NewsShots #NewsBulletin #IndiaNews"])
     return "\n".join(lines)
 
 
-def get_allowed_linkedin_pages() -> List[Tuple[str, str]]:
-    """
-    Returns strictly the 3 approved LinkedIn pages:
-    bgp main, djp main, and unite hindus.
-    """
-    candidates = [
-        ("bgp main", _normalize_org_urn(os.environ.get("BGP_MAIN_COMPANY_ID", ""))),
-        ("djp main", _normalize_org_urn(os.environ.get("DJP_MAIN_COMPANY_ID", ""))),
-        ("unite hindus", _normalize_org_urn(os.environ.get("UNITE_HINDUS_COMPANY_ID", ""))),
-    ]
-    seen_urns: Set[str] = set()
-    approved: List[Tuple[str, str]] = []
-    for label, urn in candidates:
-        if urn and urn not in seen_urns:
-            seen_urns.add(urn)
-            approved.append((label, urn))
-    return approved
+def _parse_fb_pages() -> List[Dict[str, str]]:
+    pages: List[Dict[str, str]] = []
+    seen_ids: Set[str] = set()
+
+    raw_json = os.environ.get("FB_EXTRA_PAGES_JSON", "").strip()
+    if raw_json:
+        try:
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, dict):
+                if "pages" in parsed and isinstance(parsed["pages"], list):
+                    parsed = parsed["pages"]
+                else:
+                    parsed = [{"page_id": k, "access_token": v} for k, v in parsed.items()]
+            if isinstance(parsed, list):
+                for entry in parsed:
+                    if not isinstance(entry, dict):
+                        continue
+                    pid = _clean_text(entry.get("page_id") or entry.get("id") or entry.get("pageId") or "")
+                    tok = _clean_text(
+                        entry.get("access_token") or entry.get("token") or entry.get("page_token") or ""
+                    )
+                    name = _clean_text(entry.get("name") or entry.get("page_name") or pid)
+                    if pid and tok and pid not in seen_ids:
+                        seen_ids.add(pid)
+                        pages.append({"page_id": pid, "access_token": tok, "name": name})
+        except Exception as e:
+            print(f"[WARN] Could not parse FB_EXTRA_PAGES_JSON: {e}")
+
+    single_id = _env_ci("FB_PAGE_ID", "FACEBOOK_PAGE_ID")
+    single_tok = _env_ci("FB_PAGE_ACCESS_TOKEN", "FACEBOOK_PAGE_ACCESS_TOKEN")
+    if single_id and single_tok and single_id not in seen_ids:
+        pages.insert(0, {"page_id": single_id, "access_token": single_tok, "name": "Brahmins TV"})
+
+    return pages
 
 
 def publish_facebook(mp4_path: str, caption: str) -> None:
-    page_id = os.environ.get("FB_PAGE_ID", "").strip()
-    token = os.environ.get("FB_PAGE_ACCESS_TOKEN", "").strip()
-    if not page_id or not token:
-        print("[SKIP] Facebook credentials not set (FB_PAGE_ID / FB_PAGE_ACCESS_TOKEN)")
+    pages = _parse_fb_pages()
+    if not pages:
+        print("[SKIP] No Facebook pages configured in FB_EXTRA_PAGES_JSON or FB_PAGE_ID")
         return
 
-    body, ctype = _encode_multipart(
-        {"access_token": token, "description": caption, "title": "Brahmins TV Top 25 News"},
-        "source",
-        mp4_path,
-    )
-    status, data, raw_txt = _http_json(
-        "POST",
-        f"https://graph-video.facebook.com/v21.0/{urllib.parse.quote(page_id)}/videos",
-        headers={"Content-Type": ctype},
-        raw_bytes=body,
-        timeout=180,
-    )
-    if 200 <= status < 300:
-        print(f"[OK] Facebook published video id={data.get('id') or data.get('video_id') or 'ok'}")
-    else:
-        print(f"[WARN] Facebook upload status={status}: {raw_txt[:300]}")
+    for pg in pages:
+        pid = pg["page_id"]
+        tok = pg["access_token"]
+        pname = pg["name"]
+        body, ctype = _encode_multipart(
+            {"access_token": tok, "description": caption, "title": "BTV Top 25 News Shots"},
+            "source",
+            mp4_path,
+        )
+        status, data, raw_txt = _http_json(
+            "POST",
+            f"https://graph-video.facebook.com/v21.0/{urllib.parse.quote(pid)}/videos",
+            headers={"Content-Type": ctype},
+            raw_bytes=body,
+            timeout=180,
+        )
+        if 200 <= status < 300:
+            print(f"[OK] Facebook [{pname}] published video id={data.get('id') or data.get('video_id') or 'ok'}")
+        else:
+            print(f"[WARN] Facebook [{pname}] upload status={status}: {raw_txt[:260]}")
 
 
 def publish_instagram(mp4_path: str, caption: str) -> None:
-    ig_user_id = os.environ.get("INSTAGRAM_USER_ID", "").strip()
-    token = (os.environ.get("INSTAGRAM_ACCESS_TOKEN") or os.environ.get("FB_PAGE_ACCESS_TOKEN") or "").strip()
-    video_url = os.environ.get("BULLETIN_VIDEO_URL", "").strip()
+    ig_user_id = _env_ci("INSTAGRAM_USER_ID", "IG_USER_ID")
+    token = _env_ci("INSTAGRAM_ACCESS_TOKEN", "IG_ACCESS_TOKEN", "FB_PAGE_ACCESS_TOKEN")
+    video_url = _get_public_release_video_url()
     if not ig_user_id or not token:
         print("[SKIP] Instagram credentials not set (INSTAGRAM_USER_ID / INSTAGRAM_ACCESS_TOKEN)")
         return
     if not video_url:
-        print(f"[SKIP] Instagram Reel requires a public BULLETIN_VIDEO_URL for {mp4_path}")
+        print(f"[SKIP] Public video URL unavailable for Instagram Reel ({mp4_path})")
         return
 
-    status, data, raw_txt = _http_json(
+    c_status, c_data, c_raw = _http_json(
         "POST",
         f"https://graph.facebook.com/v21.0/{urllib.parse.quote(ig_user_id)}/media",
         body_obj={
@@ -335,10 +387,56 @@ def publish_instagram(mp4_path: str, caption: str) -> None:
         },
         timeout=120,
     )
-    if 200 <= status < 300 and data.get("id"):
-        print(f"[OK] Instagram Reel container created id={data['id']}")
+    creation_id = str(c_data.get("id") or "").strip()
+    if not (200 <= c_status < 300 and creation_id):
+        print(f"[WARN] Instagram Reel container failed status={c_status}: {c_raw[:260]}")
+        return
+
+    for _ in range(18):
+        time.sleep(5)
+        s_code, s_data, _ = _http_json(
+            "GET",
+            f"https://graph.facebook.com/v21.0/{urllib.parse.quote(creation_id)}"
+            f"?fields=status_code&access_token={urllib.parse.quote(token)}",
+            timeout=30,
+        )
+        st = str(s_data.get("status_code") or "").upper()
+        if st == "FINISHED":
+            break
+        if st in ("ERROR", "EXPIRED") or s_code >= 400:
+            print(f"[WARN] Instagram Reel processing failed status={st}")
+            return
+
+    p_status, p_data, p_raw = _http_json(
+        "POST",
+        f"https://graph.facebook.com/v21.0/{urllib.parse.quote(ig_user_id)}/media_publish",
+        body_obj={"creation_id": creation_id, "access_token": token},
+        timeout=60,
+    )
+    if 200 <= p_status < 300:
+        print(f"[OK] Instagram Reel published id={p_data.get('id') or creation_id}")
     else:
-        print(f"[WARN] Instagram container status={status}: {raw_txt[:300]}")
+        print(f"[WARN] Instagram Reel publish status={p_status}: {p_raw[:260]}")
+
+
+def get_allowed_linkedin_pages() -> List[Tuple[str, str]]:
+    """
+    Returns strictly the 3 approved LinkedIn pages from bulletin.yml:
+    BGP_Main_Company_Id, DJP_Main_Company_Id, and Unite_Hindus_Company_Id.
+    Excludes DJP_Premium_Placements_Company_Id and DJP_Live_Vacancies_Company_Id.
+    """
+    candidates = [
+        ("bgp main", _normalize_org_urn(_env_ci("BGP_Main_Company_Id", "BGP_MAIN_COMPANY_ID"))),
+        ("djp main", _normalize_org_urn(_env_ci("DJP_Main_Company_Id", "DJP_MAIN_COMPANY_ID"))),
+        ("unite hindus", _normalize_org_urn(_env_ci("Unite_Hindus_Company_Id", "UNITE_HINDUS_COMPANY_ID"))),
+    ]
+    seen_urns: Set[str] = set()
+    approved: List[Tuple[str, str]] = []
+    for label, urn in candidates:
+        if urn and urn not in seen_urns:
+            seen_urns.add(urn)
+            approved.append((label, urn))
+    return approved
 
 
 def _post_linkedin_video_to_org(
@@ -393,7 +491,7 @@ def _post_linkedin_video_to_org(
         timeout=180,
     )
     if not (200 <= put_status < 300):
-        print(f"[WARN] LinkedIn [{page_label}] video binary upload failed status={put_status}: {put_raw[:250]}")
+        print(f"[WARN] LinkedIn [{page_label}] video upload failed status={put_status}: {put_raw[:250]}")
         return
 
     fin_headers = dict(headers)
@@ -427,7 +525,7 @@ def _post_linkedin_video_to_org(
             },
             "content": {
                 "media": {
-                    "title": "Brahmins TV Top 25 News Bulletin",
+                    "title": "BTV Top 25 News Shots",
                     "id": video_urn,
                 }
             },
@@ -443,8 +541,8 @@ def _post_linkedin_video_to_org(
 
 
 def publish_linkedin(mp4_path: str, caption: str) -> None:
-    access_token = os.environ.get("LINKEDIN_ACCESS_TOKEN", "").strip()
-    api_version = os.environ.get("LINKEDIN_VERSION", "").strip()
+    access_token = _env_ci("LINKEDIN_ACCESS_TOKEN")
+    api_version = _env_ci("LINKEDIN_VERSION")
     targets = get_allowed_linkedin_pages()
     if not access_token:
         print("[SKIP] LinkedIn access token not set (LINKEDIN_ACCESS_TOKEN)")
@@ -452,11 +550,13 @@ def publish_linkedin(mp4_path: str, caption: str) -> None:
     if not targets:
         print(
             "[SKIP] No URNs resolved for approved LinkedIn pages "
-            "(BGP_MAIN_COMPANY_ID, DJP_MAIN_COMPANY_ID, UNITE_HINDUS_COMPANY_ID)"
+            "(BGP_Main_Company_Id, DJP_Main_Company_Id, Unite_Hindus_Company_Id)"
         )
         return
 
-    for page_label, org_urn in targets:
+    for idx, (page_label, org_urn) in enumerate(targets):
+        if idx > 0:
+            time.sleep(3.5)
         _post_linkedin_video_to_org(
             mp4_path=mp4_path,
             org_urn=org_urn,
@@ -468,10 +568,10 @@ def publish_linkedin(mp4_path: str, caption: str) -> None:
 
 
 def publish_youtube(mp4_path: str, title: str, description: str) -> None:
-    client_id = os.environ.get("YOUTUBE_CLIENT_ID", "").strip()
-    client_secret = os.environ.get("YOUTUBE_CLIENT_SECRET", "").strip()
-    refresh_token = os.environ.get("YOUTUBE_REFRESH_TOKEN", "").strip()
-    playlist_id = os.environ.get("YOUTUBE_PLAYLIST_ID", "").strip()
+    client_id = _env_ci("YOUTUBE_CLIENT_ID")
+    client_secret = _env_ci("YOUTUBE_CLIENT_SECRET")
+    refresh_token = _env_ci("YOUTUBE_REFRESH_TOKEN")
+    playlist_id = _env_ci("YOUTUBE_PLAYLIST_ID")
     if not (client_id and client_secret and refresh_token):
         print("[SKIP] YouTube OAuth credentials not set in environment")
         return
@@ -580,7 +680,7 @@ def main() -> None:
         raise FileNotFoundError(f"Missing built video file: {OUTPUT_MP4_PATH}")
 
     caption = build_bulletin_caption(pool, slot_label)
-    yt_title = f"Brahmins TV — {slot_label} | {_get_ist_now().strftime('%d %b %Y')}"
+    yt_title = f"BTV TOP 25 NEWS SHOTS | {slot_label} ({_get_ist_now().strftime('%d %b %Y')})"
 
     publish_facebook(OUTPUT_MP4_PATH, caption)
     publish_instagram(OUTPUT_MP4_PATH, caption)
