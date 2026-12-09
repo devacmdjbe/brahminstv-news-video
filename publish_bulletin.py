@@ -1,24 +1,25 @@
 #!/usr/bin/env python3
 # CodeRule: Keep card/feed loading fallbacks, 36-hour deduplication tracking, and multi-platform
-# publishing entry points intact; read your existing repository secrets (BGP_MAIN_COMPANY_ID,
-# DJP_MAIN_COMPANY_ID, UNITE_HINDUS_COMPANY_ID, LINKEDIN_ACCESS_TOKEN, LINKEDIN_ORG_URN,
-# LINKEDIN_VERSION, NEWS_FEED_URL) and publish on LinkedIn strictly to bgp main, djp main,
-# and unite hindus (never djp_premium_placements or djp_live_vacancies).
+# publishing entry points intact; restrict LinkedIn publishing strictly to bgp main, djp main,
+# and unite hindus (never djp_premium_placements or djp_live_vacancies) and perform live API uploads.
 """
 Brahmins TV - Top 25 News Bulletin Publisher
 Loads aired bulletin cards from top25_current_bulletin.json (or NEWS_FEED_URL / local files)
-and publishes top25-latest.mp4 across configured channels, restricting LinkedIn
-posts to bgp main, djp main, and unite hindus only.
+and publishes top25-latest.mp4 to Facebook, Instagram, LinkedIn (bgp main, djp main,
+unite hindus only), and YouTube.
 """
 
 import datetime as dt
 import hashlib
 import json
+import mimetypes
 import os
 import re
+import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, List, Set, Tuple
+import uuid
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 BULLETIN_CARDS_JSON_PATH = os.environ.get("BULLETIN_CARDS_JSON_PATH", "top25_current_bulletin.json")
 OUTPUT_MP4_PATH = os.environ.get("OUTPUT_MP4_PATH", "top25-latest.mp4")
@@ -71,6 +72,72 @@ def _normalize_org_urn(raw_val: str) -> str:
         return val
     digits = re.sub(r"\D+", "", val)
     return f"urn:li:organization:{digits}" if digits else ""
+
+
+def _http_json(
+    method: str,
+    url: str,
+    headers: Optional[Dict[str, str]] = None,
+    body_obj: Optional[Dict[str, Any]] = None,
+    raw_bytes: Optional[bytes] = None,
+    timeout: int = 60,
+) -> Tuple[int, Dict[str, Any], str]:
+    hdrs = dict(headers or {})
+    data: Optional[bytes] = raw_bytes
+    if body_obj is not None:
+        data = json.dumps(body_obj).encode("utf-8")
+        hdrs.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method.upper())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = resp.getcode() or 200
+            txt = resp.read().decode("utf-8", errors="replace")
+            try:
+                parsed = json.loads(txt) if txt.strip() else {}
+            except Exception:
+                parsed = {}
+            return status, parsed if isinstance(parsed, dict) else {}, txt
+    except urllib.error.HTTPError as e:
+        status = e.code
+        txt = e.read().decode("utf-8", errors="replace") if e.fp else str(e)
+        try:
+            parsed = json.loads(txt) if txt.strip() else {}
+        except Exception:
+            parsed = {}
+        return status, parsed if isinstance(parsed, dict) else {}, txt
+    except Exception as e:
+        return 0, {}, str(e)
+
+
+def _encode_multipart(fields: Dict[str, str], file_field: str, file_path: str) -> Tuple[bytes, str]:
+    boundary = f"----BrahminsTVBoundary{uuid.uuid4().hex}"
+    crlf = "\r\n"
+    parts: List[bytes] = []
+
+    for k, v in fields.items():
+        parts.append(
+            (
+                f"--{boundary}{crlf}"
+                f'Content-Disposition: form-data; name="{k}"{crlf}{crlf}'
+                f"{v}{crlf}"
+            ).encode("utf-8")
+        )
+
+    filename = os.path.basename(file_path)
+    ctype = mimetypes.guess_type(filename)[0] or "video/mp4"
+    with open(file_path, "rb") as f:
+        file_bytes = f.read()
+
+    parts.append(
+        (
+            f"--{boundary}{crlf}"
+            f'Content-Disposition: form-data; name="{file_field}"; filename="{filename}"{crlf}'
+            f"Content-Type: {ctype}{crlf}{crlf}"
+        ).encode("utf-8")
+    )
+    parts.append(file_bytes)
+    parts.append(f"{crlf}--{boundary}--{crlf}".encode("utf-8"))
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
 
 
 def load_used_fingerprints() -> Tuple[Set[str], List[Dict[str, Any]]]:
@@ -162,7 +229,7 @@ def _resolve_feed_url() -> str:
     token = os.environ.get("BTV_ACCESS_TOKEN", "").strip()
     if token and "token" not in qs:
         qs["token"] = [token]
-    new_q = urllib.parse.urlencode({k: v[0] for k, v in qs.items()})
+    new_query = urllib.parse.urlencode({k: v[0] for k, v in qs.items()})
     return urllib.parse.urlunparse(parsed._replace(query=new_query))
 
 
@@ -227,16 +294,152 @@ def publish_facebook(mp4_path: str, caption: str) -> None:
     if not page_id or not token:
         print("[SKIP] Facebook credentials not set (FB_PAGE_ID / FB_PAGE_ACCESS_TOKEN)")
         return
-    print(f"[INFO] Ready to publish {mp4_path} to Facebook Page {page_id} ({len(caption)} chars)")
+
+    body, ctype = _encode_multipart(
+        {"access_token": token, "description": caption, "title": "Brahmins TV Top 25 News"},
+        "source",
+        mp4_path,
+    )
+    status, data, raw_txt = _http_json(
+        "POST",
+        f"https://graph-video.facebook.com/v21.0/{urllib.parse.quote(page_id)}/videos",
+        headers={"Content-Type": ctype},
+        raw_bytes=body,
+        timeout=180,
+    )
+    if 200 <= status < 300:
+        print(f"[OK] Facebook published video id={data.get('id') or data.get('video_id') or 'ok'}")
+    else:
+        print(f"[WARN] Facebook upload status={status}: {raw_txt[:300]}")
 
 
 def publish_instagram(mp4_path: str, caption: str) -> None:
     ig_user_id = os.environ.get("INSTAGRAM_USER_ID", "").strip()
     token = (os.environ.get("INSTAGRAM_ACCESS_TOKEN") or os.environ.get("FB_PAGE_ACCESS_TOKEN") or "").strip()
+    video_url = os.environ.get("BULLETIN_VIDEO_URL", "").strip()
     if not ig_user_id or not token:
         print("[SKIP] Instagram credentials not set (INSTAGRAM_USER_ID / INSTAGRAM_ACCESS_TOKEN)")
         return
-    print(f"[INFO] Ready to publish Reel {mp4_path} to Instagram {ig_user_id} ({len(caption)} chars)")
+    if not video_url:
+        print(f"[SKIP] Instagram Reel requires a public BULLETIN_VIDEO_URL for {mp4_path}")
+        return
+
+    status, data, raw_txt = _http_json(
+        "POST",
+        f"https://graph.facebook.com/v21.0/{urllib.parse.quote(ig_user_id)}/media",
+        body_obj={
+            "media_type": "REELS",
+            "video_url": video_url,
+            "caption": caption[:2200],
+            "access_token": token,
+        },
+        timeout=120,
+    )
+    if 200 <= status < 300 and data.get("id"):
+        print(f"[OK] Instagram Reel container created id={data['id']}")
+    else:
+        print(f"[WARN] Instagram container status={status}: {raw_txt[:300]}")
+
+
+def _post_linkedin_video_to_org(
+    mp4_path: str,
+    org_urn: str,
+    page_label: str,
+    commentary: str,
+    access_token: str,
+    api_version: str,
+) -> None:
+    file_size = os.path.getsize(mp4_path)
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "X-Restli-Protocol-Version": "2.0.0",
+    }
+    if api_version:
+        headers["Linkedin-Version"] = api_version
+
+    init_status, init_data, init_raw = _http_json(
+        "POST",
+        "https://api.linkedin.com/rest/videos?action=initializeUpload",
+        headers=headers,
+        body_obj={
+            "initializeUploadRequest": {
+                "owner": org_urn,
+                "fileSizeBytes": file_size,
+                "uploadCaptions": False,
+                "lifespanMinutes": 1440,
+            }
+        },
+        timeout=60,
+    )
+    val = init_data.get("value") if isinstance(init_data.get("value"), dict) else {}
+    upload_url = str(val.get("uploadUrl") or "").strip()
+    video_urn = str(val.get("video") or "").strip()
+
+    if not (200 <= init_status < 300 and upload_url and video_urn):
+        print(f"[WARN] LinkedIn [{page_label}] initializeUpload failed status={init_status}: {init_raw[:250]}")
+        return
+
+    with open(mp4_path, "rb") as f:
+        vid_bytes = f.read()
+
+    put_status, _, put_raw = _http_json(
+        "PUT",
+        upload_url,
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": "application/octet-stream",
+        },
+        raw_bytes=vid_bytes,
+        timeout=180,
+    )
+    if not (200 <= put_status < 300):
+        print(f"[WARN] LinkedIn [{page_label}] video binary upload failed status={put_status}: {put_raw[:250]}")
+        return
+
+    fin_headers = dict(headers)
+    fin_headers["Content-Type"] = "application/json"
+    _http_json(
+        "POST",
+        "https://api.linkedin.com/rest/videos?action=finalizeUpload",
+        headers=fin_headers,
+        body_obj={
+            "finalizeUploadRequest": {
+                "video": video_urn,
+                "uploadToken": "",
+                "uploadedPartIds": [],
+            }
+        },
+        timeout=60,
+    )
+
+    post_status, post_data, post_raw = _http_json(
+        "POST",
+        "https://api.linkedin.com/rest/posts",
+        headers=headers,
+        body_obj={
+            "author": org_urn,
+            "commentary": commentary[:2900],
+            "visibility": "PUBLIC",
+            "distribution": {
+                "feedDistribution": "MAIN_FEED",
+                "targetEntities": [],
+                "thirdPartyDistributionChannels": [],
+            },
+            "content": {
+                "media": {
+                    "title": "Brahmins TV Top 25 News Bulletin",
+                    "id": video_urn,
+                }
+            },
+            "lifecycleState": "PUBLISHED",
+            "isReshareDisabledByAuthor": False,
+        },
+        timeout=60,
+    )
+    if 200 <= post_status < 300:
+        print(f"[OK] LinkedIn [{page_label}] ({org_urn}) published post id={post_data.get('id') or 'ok'}")
+    else:
+        print(f"[WARN] LinkedIn [{page_label}] ({org_urn}) post failed status={post_status}: {post_raw[:250]}")
 
 
 def publish_linkedin(mp4_path: str, caption: str) -> None:
@@ -254,9 +457,13 @@ def publish_linkedin(mp4_path: str, caption: str) -> None:
         return
 
     for page_label, org_urn in targets:
-        print(
-            f"[INFO] Ready to publish {mp4_path} to LinkedIn [{page_label}] "
-            f"({org_urn}, version={api_version or 'default'}) ({len(caption)} chars)"
+        _post_linkedin_video_to_org(
+            mp4_path=mp4_path,
+            org_urn=org_urn,
+            page_label=page_label,
+            commentary=caption,
+            access_token=access_token,
+            api_version=api_version,
         )
 
 
@@ -268,10 +475,80 @@ def publish_youtube(mp4_path: str, title: str, description: str) -> None:
     if not (client_id and client_secret and refresh_token):
         print("[SKIP] YouTube OAuth credentials not set in environment")
         return
-    print(
-        f"[INFO] Ready to upload {mp4_path} to YouTube: {title} "
-        f"(playlist={playlist_id or 'default'}, {len(description)} chars)"
+
+    token_status, token_data, token_raw = _http_json(
+        "POST",
+        "https://oauth2.googleapis.com/token",
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        raw_bytes=urllib.parse.urlencode(
+            {
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "refresh_token": refresh_token,
+                "grant_type": "refresh_token",
+            }
+        ).encode("utf-8"),
+        timeout=30,
     )
+    access_token = str(token_data.get("access_token") or "").strip()
+    if not (200 <= token_status < 300 and access_token):
+        print(f"[WARN] YouTube token refresh failed status={token_status}: {token_raw[:200]}")
+        return
+
+    meta = {
+        "snippet": {"title": title[:95], "description": description[:4900], "categoryId": "25"},
+        "status": {"privacyStatus": "public", "selfDeclaredMadeForKids": False},
+    }
+    init_req = urllib.request.Request(
+        "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status",
+        data=json.dumps(meta).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": "application/json; charset=UTF-8",
+            "X-Upload-Content-Type": "video/mp4",
+            "X-Upload-Content-Length": str(os.path.getsize(mp4_path)),
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(init_req, timeout=60) as resp:
+            upload_session_url = resp.headers.get("Location", "").strip()
+    except Exception as e:
+        print(f"[WARN] YouTube resumable upload init failed: {e}")
+        return
+
+    if not upload_session_url:
+        print("[WARN] YouTube upload session URL missing")
+        return
+
+    with open(mp4_path, "rb") as f:
+        vid_bytes = f.read()
+
+    up_status, up_data, up_raw = _http_json(
+        "PUT",
+        upload_session_url,
+        headers={"Content-Type": "video/mp4", "Content-Length": str(len(vid_bytes))},
+        raw_bytes=vid_bytes,
+        timeout=240,
+    )
+    video_id = str(up_data.get("id") or "").strip()
+    if 200 <= up_status < 300 and video_id:
+        print(f"[OK] YouTube uploaded video id={video_id}")
+        if playlist_id:
+            _http_json(
+                "POST",
+                "https://www.googleapis.com/youtube/v3/playlistItems?part=snippet",
+                headers={"Authorization": f"Bearer {access_token}"},
+                body_obj={
+                    "snippet": {
+                        "playlistId": playlist_id,
+                        "resourceId": {"kind": "youtube#video", "videoId": video_id},
+                    }
+                },
+                timeout=30,
+            )
+    else:
+        print(f"[WARN] YouTube video upload status={up_status}: {up_raw[:250]}")
 
 
 def main() -> None:
