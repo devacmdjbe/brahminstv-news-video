@@ -36,6 +36,7 @@ USED_BULLETINS_FILE = (
 )
 DEDUP_LOOKBACK_HOURS = 36
 DEFAULT_BRAHMINS_TV_ORG_URN = "urn:li:organization:143771928"
+LINKEDIN_FALLBACK_CHUNK_BYTES = 4 * 1024 * 1024  # 4 MB chunks if single PUT returns 413
 
 LOCAL_SOURCE_CANDIDATES = [
     BULLETIN_CARDS_JSON_PATH,
@@ -146,6 +147,30 @@ def _http_json(
         except Exception:
             parsed = {}
         return status, parsed if isinstance(parsed, dict) else {}, txt
+    except Exception as e:
+        return 0, {}, str(e)
+
+
+def _http_raw_with_headers(
+    method: str,
+    url: str,
+    headers: Optional[Dict[str, str]] = None,
+    raw_bytes: Optional[bytes] = None,
+    timeout: int = 180,
+) -> Tuple[int, Dict[str, str], str]:
+    hdrs = dict(headers or {})
+    req = urllib.request.Request(url, data=raw_bytes, headers=hdrs, method=method.upper())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = resp.getcode() or 200
+            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+            txt = resp.read().decode("utf-8", errors="replace")
+            return status, resp_headers, txt
+    except urllib.error.HTTPError as e:
+        status = e.code
+        resp_headers = {k.lower(): v for k, v in e.headers.items()} if e.headers else {}
+        txt = e.read().decode("utf-8", errors="replace") if e.fp else str(e)
+        return status, resp_headers, txt
     except Exception as e:
         return 0, {}, str(e)
 
@@ -312,10 +337,10 @@ def build_bulletin_caption(items: List[Dict[str, str]], slot_label: str) -> str:
 
 
 def _looks_like_fb_token(tok: str) -> bool:
-    t = _clean_text(tok)
+    t = _clean_text(tok).strip('"').strip("'")
     if len(t) < 20 or " " in t:
         return False
-    return re.fullmatch(r"[A-Za-z0-9._-]+", t) is not None
+    return re.fullmatch(r"[A-Za-z0-9._|-]+", t) is not None
 
 
 def _parse_fb_pages() -> List[Dict[str, str]]:
@@ -323,7 +348,7 @@ def _parse_fb_pages() -> List[Dict[str, str]]:
     seen_ids: Set[str] = set()
     ignored_keys = {"data", "paging", "error", "summary", "meta"}
 
-    raw_json = os.environ.get("FB_EXTRA_PAGES_JSON", "").strip()
+    raw_json = _env_ci("FB_EXTRA_PAGES_JSON", "FACEBOOK_EXTRA_PAGES_JSON")
     if raw_json:
         try:
             parsed = json.loads(raw_json)
@@ -334,8 +359,8 @@ def _parse_fb_pages() -> List[Dict[str, str]]:
                         if isinstance(item, dict):
                             pid = _clean_text(item.get("page_id") or item.get("id") or item.get("pageId") or "")
                             tok = _clean_text(
-                                item.get("access_token") or item.get("token") or item.get("page_token") or ""
-                            )
+                                item.get("access_token") or item.get("token") or item.get("page_token") or item.get("pageToken") or ""
+                            ).strip('"').strip("'")
                             name = _clean_text(item.get("name") or item.get("page_name") or pid)
                             entries.append({"page_id": pid, "access_token": tok, "name": name})
                 else:
@@ -346,19 +371,23 @@ def _parse_fb_pages() -> List[Dict[str, str]]:
                         if isinstance(v, dict):
                             pid = _clean_text(v.get("page_id") or v.get("id") or v.get("pageId") or k_clean)
                             tok = _clean_text(
-                                v.get("access_token") or v.get("token") or v.get("page_token") or ""
-                            )
+                                v.get("access_token") or v.get("token") or v.get("page_token") or v.get("pageToken") or ""
+                            ).strip('"').strip("'")
                             name = _clean_text(v.get("name") or v.get("page_name") or k_clean)
                             entries.append({"page_id": pid, "access_token": tok, "name": name})
                         elif isinstance(v, str):
-                            entries.append({"page_id": k_clean, "access_token": _clean_text(v), "name": k_clean})
+                            entries.append({
+                                "page_id": k_clean,
+                                "access_token": _clean_text(v).strip('"').strip("'"),
+                                "name": k_clean,
+                            })
             elif isinstance(parsed, list):
                 for item in parsed:
                     if isinstance(item, dict):
                         pid = _clean_text(item.get("page_id") or item.get("id") or item.get("pageId") or "")
                         tok = _clean_text(
-                            item.get("access_token") or item.get("token") or item.get("page_token") or ""
-                        )
+                            item.get("access_token") or item.get("token") or item.get("page_token") or item.get("pageToken") or ""
+                        ).strip('"').strip("'")
                         name = _clean_text(item.get("name") or item.get("page_name") or pid)
                         entries.append({"page_id": pid, "access_token": tok, "name": name})
 
@@ -369,6 +398,7 @@ def _parse_fb_pages() -> List[Dict[str, str]]:
                 if not pid or pid.lower() in ignored_keys:
                     continue
                 if not _looks_like_fb_token(tok):
+                    print(f"[WARN] Facebook page [{pname}] ({pid}) skipped: invalid or short token")
                     continue
                 if pid not in seen_ids:
                     seen_ids.add(pid)
@@ -377,7 +407,7 @@ def _parse_fb_pages() -> List[Dict[str, str]]:
             print(f"[WARN] Could not parse FB_EXTRA_PAGES_JSON: {e}")
 
     single_id = _env_ci("FB_PAGE_ID", "FACEBOOK_PAGE_ID")
-    single_tok = _env_ci("FB_PAGE_ACCESS_TOKEN", "FACEBOOK_PAGE_ACCESS_TOKEN")
+    single_tok = _env_ci("FB_PAGE_ACCESS_TOKEN", "FACEBOOK_PAGE_ACCESS_TOKEN", "FB_PAGE_TOKEN", "META_PAGE_TOKEN").strip('"').strip("'")
     if single_id and _looks_like_fb_token(single_tok) and single_id not in seen_ids:
         pages.insert(0, {"page_id": single_id, "access_token": single_tok, "name": "Brahmins TV"})
 
@@ -390,7 +420,9 @@ def publish_facebook(mp4_path: str, caption: str) -> None:
         print("[SKIP] No valid Facebook page tokens found in FB_EXTRA_PAGES_JSON or FB_PAGE_ID")
         return
 
-    for pg in pages:
+    for idx, pg in enumerate(pages):
+        if idx > 0:
+            time.sleep(2)
         pid = pg["page_id"]
         tok = pg["access_token"]
         pname = pg["name"]
@@ -404,7 +436,7 @@ def publish_facebook(mp4_path: str, caption: str) -> None:
             f"https://graph-video.facebook.com/v21.0/{urllib.parse.quote(pid)}/videos",
             headers={"Content-Type": ctype},
             raw_bytes=body,
-            timeout=180,
+            timeout=240,
         )
         if 200 <= status < 300:
             print(f"[OK] Facebook [{pname}] published video id={data.get('id') or data.get('video_id') or 'ok'}")
@@ -413,8 +445,8 @@ def publish_facebook(mp4_path: str, caption: str) -> None:
 
 
 def publish_instagram(mp4_path: str, caption: str) -> None:
-    ig_user_id = _env_ci("INSTAGRAM_USER_ID", "IG_USER_ID")
-    token = _env_ci("INSTAGRAM_ACCESS_TOKEN", "IG_ACCESS_TOKEN", "FB_PAGE_ACCESS_TOKEN")
+    ig_user_id = _env_ci("INSTAGRAM_USER_ID", "INSTAGRAM_BUSINESS_ACCOUNT_ID", "IG_USER_ID")
+    token = _env_ci("INSTAGRAM_ACCESS_TOKEN", "IG_ACCESS_TOKEN", "FB_PAGE_ACCESS_TOKEN", "FACEBOOK_PAGE_ACCESS_TOKEN")
     video_url = _get_public_release_video_url()
     if not ig_user_id or not token:
         print("[SKIP] Instagram credentials not set (INSTAGRAM_USER_ID / INSTAGRAM_ACCESS_TOKEN)")
@@ -494,22 +526,138 @@ def get_allowed_linkedin_pages() -> List[Tuple[str, str]]:
     return approved
 
 
-def _extract_linkedin_upload_info(init_data: Dict[str, Any], init_raw: str) -> Tuple[str, str]:
-    val = init_data.get("value") if isinstance(init_data.get("value"), dict) else {}
-    upload_url = str(val.get("uploadUrl") or init_data.get("uploadUrl") or "").strip()
+def _extract_linkedin_upload_plan(
+    init_data: Dict[str, Any], init_raw: str
+) -> Tuple[List[Dict[str, Any]], str, str]:
+    """
+    Extracts LinkedIn's multi-part uploadInstructions list (uploadUrl, firstByte,
+    lastByte), video URN, and optional uploadToken from initializeUpload.
+    """
+    val = init_data.get("value") if isinstance(init_data.get("value"), dict) else init_data
     video_urn = str(val.get("video") or init_data.get("video") or "").strip()
+    upload_token = str(val.get("uploadToken") or init_data.get("uploadToken") or "").strip()
+    raw_instructions = val.get("uploadInstructions") if isinstance(val.get("uploadInstructions"), list) else []
+
+    instructions: List[Dict[str, Any]] = []
+    for inst in raw_instructions:
+        if not isinstance(inst, dict):
+            continue
+        u_url = str(inst.get("uploadUrl") or "").strip()
+        if not u_url:
+            continue
+        first_b = inst.get("firstByte")
+        last_b = inst.get("lastByte")
+        instructions.append({
+            "uploadUrl": u_url,
+            "firstByte": int(first_b) if first_b is not None else None,
+            "lastByte": int(last_b) if last_b is not None else None,
+        })
+
+    if not instructions:
+        single_url = str(val.get("uploadUrl") or init_data.get("uploadUrl") or "").strip()
+        if not single_url and init_raw:
+            m_url = re.search(r'uploadUrl"\s*:\s*"([^"]+)"', init_raw)
+            if m_url:
+                single_url = m_url.group(1)
+        if single_url:
+            instructions.append({"uploadUrl": single_url, "firstByte": None, "lastByte": None})
 
     if not video_urn and init_raw:
         m_vid = re.search(r"(urn:li:video:[A-Za-z0-9_-]+)", init_raw)
         if m_vid:
             video_urn = m_vid.group(1)
 
-    if not upload_url and init_raw:
-        m_url = re.search(r'uploadUrl"\s*:\s*"([^"]+)"', init_raw)
-        if m_url:
-            upload_url = m_url.group(1)
+    return instructions, video_urn, upload_token
 
-    return upload_url, video_urn
+
+def _upload_linkedin_multipart_instructions(
+    instructions: List[Dict[str, Any]],
+    vid_bytes: bytes,
+    access_token: str,
+    page_label: str,
+) -> Tuple[bool, List[str]]:
+    """
+    Follows LinkedIn's exact uploadInstructions byte-range slices (supporting large
+    10+ minute videos cleanly) and returns the collected ETag uploadedPartIds.
+    """
+    total_len = len(vid_bytes)
+    part_etags: List[str] = []
+
+    for part_idx, inst in enumerate(instructions):
+        u_url = inst["uploadUrl"]
+        first_b = inst["firstByte"]
+        last_b = inst["lastByte"]
+
+        if first_b is not None and last_b is not None and last_b >= first_b:
+            slice_bytes = vid_bytes[first_b : last_b + 1]
+            req_headers = {
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/octet-stream",
+            }
+            status, resp_hdrs, raw_txt = _http_raw_with_headers(
+                "PUT",
+                u_url,
+                headers=req_headers,
+                raw_bytes=slice_bytes,
+                timeout=240,
+            )
+            if not (200 <= status < 300):
+                print(
+                    f"[WARN] LinkedIn [{page_label}] part {part_idx + 1}/{len(instructions)} "
+                    f"({first_b}-{last_b}) failed status={status}: {raw_txt[:220]}"
+                )
+                return False, []
+            etag = str(resp_hdrs.get("etag") or "").strip().strip('"')
+            if etag:
+                part_etags.append(etag)
+        else:
+            # Single-instruction response: try full PUT first, then chunked Content-Range on 413
+            status, resp_hdrs, raw_txt = _http_raw_with_headers(
+                "PUT",
+                u_url,
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "Content-Type": "application/octet-stream",
+                },
+                raw_bytes=vid_bytes,
+                timeout=240,
+            )
+            if 200 <= status < 300:
+                etag = str(resp_hdrs.get("etag") or "").strip().strip('"')
+                if etag:
+                    part_etags.append(etag)
+                return True, part_etags
+
+            if status != 413:
+                print(f"[WARN] LinkedIn [{page_label}] video upload failed status={status}: {raw_txt[:250]}")
+                return False, []
+
+            print(f"[INFO] LinkedIn [{page_label}] single PUT returned 413 ({total_len} bytes); retrying in chunks")
+            for offset in range(0, total_len, LINKEDIN_FALLBACK_CHUNK_BYTES):
+                chunk = vid_bytes[offset : offset + LINKEDIN_FALLBACK_CHUNK_BYTES]
+                end_byte = offset + len(chunk) - 1
+                c_status, c_hdrs, c_raw = _http_raw_with_headers(
+                    "PUT",
+                    u_url,
+                    headers={
+                        "Authorization": f"Bearer {access_token}",
+                        "Content-Type": "application/octet-stream",
+                        "Content-Range": f"bytes {offset}-{end_byte}/{total_len}",
+                    },
+                    raw_bytes=chunk,
+                    timeout=240,
+                )
+                if not (200 <= c_status < 300):
+                    print(
+                        f"[WARN] LinkedIn [{page_label}] chunk {offset}-{end_byte} failed "
+                        f"status={c_status}: {c_raw[:220]}"
+                    )
+                    return False, []
+                c_etag = str(c_hdrs.get("etag") or "").strip().strip('"')
+                if c_etag:
+                    part_etags.append(c_etag)
+
+    return True, part_etags
 
 
 def _post_linkedin_video_to_org(
@@ -537,48 +685,47 @@ def _post_linkedin_video_to_org(
                 "owner": org_urn,
                 "fileSizeBytes": file_size,
                 "uploadCaptions": False,
+                "uploadThumbnail": False,
             }
         },
         timeout=60,
     )
-    upload_url, video_urn = _extract_linkedin_upload_info(init_data, init_raw)
+    instructions, video_urn, upload_token = _extract_linkedin_upload_plan(init_data, init_raw)
 
-    if not (200 <= init_status < 300 and upload_url and video_urn):
+    if not (200 <= init_status < 300 and instructions and video_urn):
         print(f"[WARN] LinkedIn [{page_label}] initializeUpload failed status={init_status}: {init_raw[:250]}")
         return
 
     with open(mp4_path, "rb") as f:
         vid_bytes = f.read()
 
-    put_status, _, put_raw = _http_json(
-        "PUT",
-        upload_url,
-        headers={
-            "Authorization": f"Bearer {access_token}",
-            "Content-Type": "application/octet-stream",
-        },
-        raw_bytes=vid_bytes,
-        timeout=180,
+    ok_upload, part_etags = _upload_linkedin_multipart_instructions(
+        instructions=instructions,
+        vid_bytes=vid_bytes,
+        access_token=access_token,
+        page_label=page_label,
     )
-    if not (200 <= put_status < 300):
-        print(f"[WARN] LinkedIn [{page_label}] video upload failed status={put_status}: {put_raw[:250]}")
+    if not ok_upload:
         return
 
     fin_headers = dict(headers)
     fin_headers["Content-Type"] = "application/json"
-    _http_json(
+    fin_status, _, fin_raw = _http_json(
         "POST",
         "https://api.linkedin.com/rest/videos?action=finalizeUpload",
         headers=fin_headers,
         body_obj={
             "finalizeUploadRequest": {
                 "video": video_urn,
-                "uploadToken": "",
-                "uploadedPartIds": [],
+                "uploadToken": upload_token,
+                "uploadedPartIds": part_etags,
             }
         },
         timeout=60,
     )
+    if not (200 <= fin_status < 300):
+        print(f"[WARN] LinkedIn [{page_label}] finalizeUpload status={fin_status}: {fin_raw[:250]}")
+        return
 
     post_status, post_data, post_raw = _http_json(
         "POST",
