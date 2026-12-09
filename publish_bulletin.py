@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # CodeRule: Keep card/feed loading fallbacks, 36-hour deduplication tracking, and multi-platform
-# publishing entry points intact; publish on LinkedIn exclusively to bgp main, djp main, and
-# unite hindus via environment-configured organization URNs.
+# publishing entry points intact; read your existing repository secrets (BGP_MAIN_COMPANY_ID,
+# DJP_MAIN_COMPANY_ID, UNITE_HINDUS_COMPANY_ID, LINKEDIN_ACCESS_TOKEN, LINKEDIN_ORG_URN,
+# LINKEDIN_VERSION, NEWS_FEED_URL) and publish on LinkedIn strictly to bgp main, djp main,
+# and unite hindus (never djp_premium_placements or djp_live_vacancies).
 """
 Brahmins TV - Top 25 News Bulletin Publisher
-Loads aired bulletin cards from top25_current_bulletin.json (or feed/local sources)
+Loads aired bulletin cards from top25_current_bulletin.json (or NEWS_FEED_URL / local files)
 and publishes top25-latest.mp4 across configured channels, restricting LinkedIn
-posts to bgp main, djp main, and unite hindus.
+posts to bgp main, djp main, and unite hindus only.
 """
 
 import datetime as dt
@@ -59,6 +61,16 @@ def _clean_text(val: Any) -> str:
 def _story_fingerprint(title: str) -> str:
     norm = re.sub(r"[^a-z0-9]+", " ", _clean_text(title).lower()).strip()
     return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:16]
+
+
+def _normalize_org_urn(raw_val: str) -> str:
+    val = _clean_text(raw_val)
+    if not val:
+        return ""
+    if val.startswith("urn:li:organization:"):
+        return val
+    digits = re.sub(r"\D+", "", val)
+    return f"urn:li:organization:{digits}" if digits else ""
 
 
 def load_used_fingerprints() -> Tuple[Set[str], List[Dict[str, Any]]]:
@@ -136,9 +148,9 @@ def _extract_items(payload: Any) -> List[Dict[str, str]]:
 
 def _resolve_feed_url() -> str:
     explicit = (
-        os.environ.get("TOP50_JSON_URL", "").strip()
+        os.environ.get("NEWS_FEED_URL", "").strip()
+        or os.environ.get("TOP50_JSON_URL", "").strip()
         or os.environ.get("ARCHIVE_JSON_URL", "").strip()
-        or os.environ.get("NEWS_FEED_URL", "").strip()
     )
     base_url = explicit or os.environ.get("APPS_SCRIPT_URL", "").strip()
     if not base_url:
@@ -150,7 +162,7 @@ def _resolve_feed_url() -> str:
     token = os.environ.get("BTV_ACCESS_TOKEN", "").strip()
     if token and "token" not in qs:
         qs["token"] = [token]
-    new_query = urllib.parse.urlencode({k: v[0] for k, v in qs.items()})
+    new_q = urllib.parse.urlencode({k: v[0] for k, v in qs.items()})
     return urllib.parse.urlunparse(parsed._replace(query=new_query))
 
 
@@ -192,15 +204,21 @@ def build_bulletin_caption(items: List[Dict[str, str]], slot_label: str) -> str:
 
 def get_allowed_linkedin_pages() -> List[Tuple[str, str]]:
     """
-    Returns strictly the 3 approved LinkedIn pages in order:
+    Returns strictly the 3 approved LinkedIn pages:
     bgp main, djp main, and unite hindus.
     """
-    configured: List[Tuple[str, str]] = [
-        ("bgp main", os.environ.get("LINKEDIN_BGP_MAIN_URN", "").strip()),
-        ("djp main", os.environ.get("LINKEDIN_DJP_MAIN_URN", "").strip()),
-        ("unite hindus", os.environ.get("LINKEDIN_UNITE_HINDUS_URN", "").strip()),
+    candidates = [
+        ("bgp main", _normalize_org_urn(os.environ.get("BGP_MAIN_COMPANY_ID", ""))),
+        ("djp main", _normalize_org_urn(os.environ.get("DJP_MAIN_COMPANY_ID", ""))),
+        ("unite hindus", _normalize_org_urn(os.environ.get("UNITE_HINDUS_COMPANY_ID", ""))),
     ]
-    return [(label, urn) for label, urn in configured if urn]
+    seen_urns: Set[str] = set()
+    approved: List[Tuple[str, str]] = []
+    for label, urn in candidates:
+        if urn and urn not in seen_urns:
+            seen_urns.add(urn)
+            approved.append((label, urn))
+    return approved
 
 
 def publish_facebook(mp4_path: str, caption: str) -> None:
@@ -213,39 +231,47 @@ def publish_facebook(mp4_path: str, caption: str) -> None:
 
 
 def publish_instagram(mp4_path: str, caption: str) -> None:
-    ig_user_id = os.environ.get("IG_USER_ID", "").strip()
-    token = (os.environ.get("IG_ACCESS_TOKEN") or os.environ.get("FB_PAGE_ACCESS_TOKEN") or "").strip()
+    ig_user_id = os.environ.get("INSTAGRAM_USER_ID", "").strip()
+    token = (os.environ.get("INSTAGRAM_ACCESS_TOKEN") or os.environ.get("FB_PAGE_ACCESS_TOKEN") or "").strip()
     if not ig_user_id or not token:
-        print("[SKIP] Instagram credentials not set (IG_USER_ID / IG_ACCESS_TOKEN)")
+        print("[SKIP] Instagram credentials not set (INSTAGRAM_USER_ID / INSTAGRAM_ACCESS_TOKEN)")
         return
     print(f"[INFO] Ready to publish Reel {mp4_path} to Instagram {ig_user_id} ({len(caption)} chars)")
 
 
 def publish_linkedin(mp4_path: str, caption: str) -> None:
     access_token = os.environ.get("LINKEDIN_ACCESS_TOKEN", "").strip()
+    api_version = os.environ.get("LINKEDIN_VERSION", "").strip()
     targets = get_allowed_linkedin_pages()
     if not access_token:
         print("[SKIP] LinkedIn access token not set (LINKEDIN_ACCESS_TOKEN)")
         return
     if not targets:
         print(
-            "[SKIP] No allowed LinkedIn page URNs set "
-            "(LINKEDIN_BGP_MAIN_URN, LINKEDIN_DJP_MAIN_URN, LINKEDIN_UNITE_HINDUS_URN)"
+            "[SKIP] No URNs resolved for approved LinkedIn pages "
+            "(BGP_MAIN_COMPANY_ID, DJP_MAIN_COMPANY_ID, UNITE_HINDUS_COMPANY_ID)"
         )
         return
 
-    for page_label, org_urn in targets[:3]:
-        print(f"[INFO] Ready to publish {mp4_path} to LinkedIn [{page_label}] ({org_urn}) ({len(caption)} chars)")
+    for page_label, org_urn in targets:
+        print(
+            f"[INFO] Ready to publish {mp4_path} to LinkedIn [{page_label}] "
+            f"({org_urn}, version={api_version or 'default'}) ({len(caption)} chars)"
+        )
 
 
 def publish_youtube(mp4_path: str, title: str, description: str) -> None:
     client_id = os.environ.get("YOUTUBE_CLIENT_ID", "").strip()
     client_secret = os.environ.get("YOUTUBE_CLIENT_SECRET", "").strip()
     refresh_token = os.environ.get("YOUTUBE_REFRESH_TOKEN", "").strip()
+    playlist_id = os.environ.get("YOUTUBE_PLAYLIST_ID", "").strip()
     if not (client_id and client_secret and refresh_token):
         print("[SKIP] YouTube OAuth credentials not set in environment")
         return
-    print(f"[INFO] Ready to upload {mp4_path} to YouTube: {title} ({len(description)} chars)")
+    print(
+        f"[INFO] Ready to upload {mp4_path} to YouTube: {title} "
+        f"(playlist={playlist_id or 'default'}, {len(description)} chars)"
+    )
 
 
 def main() -> None:
