@@ -5,14 +5,14 @@
 # the exact env variable names in bulletin.yml (FB_EXTRA_PAGES_JSON, INSTAGRAM_USER_ID,
 # INSTAGRAM_ACCESS_TOKEN, RELEASE_TAG, GITHUB_REPOSITORY, LINKEDIN_ACCESS_TOKEN,
 # LINKEDIN_VERSION, BGP_Main_Company_Id, Unite_Hindus_Company_Id, DJP_Main_Company_Id,
-# YOUTUBE_*), restrict LinkedIn strictly to bgp main, djp main, and unite hindus (never
-# djp_premium_placements or djp_live_vacancies), and handle LinkedIn 200 initializeUpload
+# YOUTUBE_*), keep LinkedIn video bulletins strictly on Brahmins TV page alone
+# (never on Deva's personal ID or reshare orgs), and handle LinkedIn 200 initializeUpload
 # responses cleanly even when log masking alters raw JSON text.
 """
 Brahmins TV - Top 25 News Bulletin Publisher
 Connects to the existing bulletin.yml environment variables and GitHub Release
 asset URL, publishing top25-latest.mp4 to Facebook (FB_EXTRA_PAGES_JSON),
-Instagram Reels, LinkedIn (bgp main, djp main, unite hindus only), and YouTube.
+Instagram Reels, LinkedIn (Brahmins TV page alone), and YouTube.
 """
 
 import datetime as dt
@@ -35,6 +35,7 @@ USED_BULLETINS_FILE = (
     or os.environ.get("USED_BULLETINS_FILE", "used_bulletins.json")
 )
 DEDUP_LOOKBACK_HOURS = 36
+DEFAULT_BRAHMINS_TV_ORG_URN = "urn:li:organization:143771928"
 
 LOCAL_SOURCE_CANDIDATES = [
     BULLETIN_CARDS_JSON_PATH,
@@ -52,15 +53,20 @@ def _get_ist_now() -> dt.datetime:
     return dt.datetime.now(ist)
 
 
+def _is_approved_video_bulletin_hour() -> bool:
+    allow_any = os.environ.get("ALLOW_NON_7AM_7PM_BULLETIN", "").strip().lower() in ("1", "true", "yes")
+    if allow_any:
+        return True
+    now_ist = _get_ist_now()
+    # Strictly 7:00 AM (hour 7) and 7:00 PM (hour 19) IST windows
+    return now_ist.hour in (7, 19)
+
+
 def _resolve_time_window() -> Tuple[int, int, str]:
     now_h = _get_ist_now().hour
-    if now_h >= 22 or now_h < 5:
-        return 22, 5, "1st Bulletin (10 PM - 5 AM)"
-    if 5 <= now_h < 11:
-        return 5, 11, "12 PM Bulletin (5 AM - 11 AM)"
-    if 11 <= now_h < 16:
-        return 11, 16, "5 PM Bulletin (11 AM - 4 PM)"
-    return 16, 21, "10 PM Bulletin (4 PM - 9 PM)"
+    if now_h < 12:
+        return 7, 12, "7 AM Bulletin"
+    return 19, 24, "7 PM Bulletin"
 
 
 def _clean_text(val: Any) -> str:
@@ -297,7 +303,8 @@ def load_bulletin_items() -> Tuple[str, List[Dict[str, str]]]:
 
 def build_bulletin_caption(items: List[Dict[str, str]], slot_label: str) -> str:
     ist_str = _get_ist_now().strftime("%d %b %Y, %I:%M %p IST")
-    lines = [f"BTV TOP 25 NEWS SHOTS | {slot_label} ({ist_str})", ""]
+    lead_title = _clean_text(items[0]["title"]) if items else slot_label
+    lines = [f"BTV TOP 25 NEWS SHOTS | {ist_str} | {lead_title}", ""]
     for idx, it in enumerate(items[:25], start=1):
         lines.append(f"{idx:02d}. {it['title']}")
     lines.extend(["", "#BrahminsTV #Top25NewsShots #NewsBulletin #IndiaNews"])
@@ -459,11 +466,19 @@ def publish_instagram(mp4_path: str, caption: str) -> None:
         print(f"[WARN] Instagram Reel publish status={p_status}: {p_raw[:260]}")
 
 
+def get_brahminstv_linkedin_target() -> Tuple[str, str]:
+    """
+    News video bulletins on LinkedIn are published strictly to the Brahmins TV
+    organization page alone (never Deva's personal ID or reshare orgs).
+    """
+    raw_urn = _env_ci("LINKEDIN_ORG_URN_BRAHMINS_TV", "LINKEDIN_ORG_URN") or DEFAULT_BRAHMINS_TV_ORG_URN
+    return "brahminstv page", _normalize_org_urn(raw_urn)
+
+
 def get_allowed_linkedin_pages() -> List[Tuple[str, str]]:
     """
-    Returns strictly the 3 approved LinkedIn pages from bulletin.yml:
-    BGP_Main_Company_Id, DJP_Main_Company_Id, and Unite_Hindus_Company_Id.
-    Excludes DJP_Premium_Placements_Company_Id and DJP_Live_Vacancies_Company_Id.
+    Approved LinkedIn organization targets helper retained for compatibility
+    (BGP_Main_Company_Id, DJP_Main_Company_Id, Unite_Hindus_Company_Id).
     """
     candidates = [
         ("bgp main", _normalize_org_urn(_env_ci("BGP_Main_Company_Id", "BGP_MAIN_COMPANY_ID"))),
@@ -597,29 +612,23 @@ def _post_linkedin_video_to_org(
 
 def publish_linkedin(mp4_path: str, caption: str) -> None:
     access_token = _env_ci("LINKEDIN_ACCESS_TOKEN")
+    page_label, org_urn = get_brahminstv_linkedin_target()
     api_version = _env_ci("LINKEDIN_VERSION")
-    targets = get_allowed_linkedin_pages()
     if not access_token:
         print("[SKIP] LinkedIn access token not set (LINKEDIN_ACCESS_TOKEN)")
         return
-    if not targets:
-        print(
-            "[SKIP] No URNs resolved for approved LinkedIn pages "
-            "(BGP_Main_Company_Id, DJP_Main_Company_Id, Unite_Hindus_Company_Id)"
-        )
+    if not org_urn:
+        print("[SKIP] Brahmins TV LinkedIn organization URN not resolved")
         return
 
-    for idx, (page_label, org_urn) in enumerate(targets):
-        if idx > 0:
-            time.sleep(3.5)
-        _post_linkedin_video_to_org(
-            mp4_path=mp4_path,
-            org_urn=org_urn,
-            page_label=page_label,
-            commentary=caption,
-            access_token=access_token,
-            api_version=api_version,
-        )
+    _post_linkedin_video_to_org(
+        mp4_path=mp4_path,
+        org_urn=org_urn,
+        page_label=page_label,
+        commentary=caption,
+        access_token=access_token,
+        api_version=api_version,
+    )
 
 
 def publish_youtube(mp4_path: str, title: str, description: str) -> None:
@@ -707,6 +716,11 @@ def publish_youtube(mp4_path: str, title: str, description: str) -> None:
 
 
 def main() -> None:
+    if not _is_approved_video_bulletin_hour():
+        ist_now = _get_ist_now().strftime("%d %b %Y, %I:%M %p IST")
+        print(f"[SKIP] News video bulletin only runs at 7:00 AM and 7:00 PM IST (current: {ist_now}).")
+        return
+
     _, _, slot_label = _resolve_time_window()
     used_fps, prior_entries = load_used_fingerprints()
     source_used, raw_items = load_bulletin_items()
@@ -731,11 +745,13 @@ def main() -> None:
     if not pool:
         raise RuntimeError("No usable news items found in archive feed.")
 
-    if not os.path.exists(OUTPUT_MP4_PATH):
-        raise FileNotFoundError(f"Missing built video file: {OUTPUT_MP4_PATH}")
+    if not os.path.exists(OUTPUT_MP4_PATH) or os.path.getsize(OUTPUT_MP4_PATH) <= 0:
+        raise FileNotFoundError(f"Missing or empty built video file: {OUTPUT_MP4_PATH}")
 
     caption = build_bulletin_caption(pool, slot_label)
-    yt_title = f"BTV TOP 25 NEWS SHOTS | {slot_label} ({_get_ist_now().strftime('%d %b %Y')})"
+    ist_date = _get_ist_now().strftime("%d %b %Y, %I:%M %p IST")
+    lead_title = _clean_text(pool[0]["title"])[:65]
+    yt_title = f"BTV TOP 25 NEWS SHOTS | {ist_date} | {lead_title}"[:95]
 
     publish_facebook(OUTPUT_MP4_PATH, caption)
     publish_instagram(OUTPUT_MP4_PATH, caption)
