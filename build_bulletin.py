@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # CodeRule: Retain all existing functions, constants, TTS rules, deduplication/filtering logic,
-# 5-voice roster, 165s cap, and FFmpeg assembly intact; only swap SLOT_NEWS (top) and
-# SLOT_PHOTO (bottom) with safe right/bottom margins for full-screen mobile view.
+# 5-voice roster, 165s cap, and FFmpeg assembly intact; keep SLOT_NEWS slightly lower inside the
+# upper box with safe right margin and keep SLOT_PHOTO aligned to the lower frame.
 """
 Brahmins TV - Top 25 News Shots Vertical (9:16) Bulletin Builder
 Uses edge-tts neural voices with 5 distinct speaker profiles, retry & fallback
@@ -47,9 +47,11 @@ BULLETIN_CARDS_JSON_PATH = os.environ.get("BULLETIN_CARDS_JSON_PATH", "top25_cur
 
 TEMPLATE_PATH = os.environ.get("STUDIO_TEMPLATE_PATH", "assets/studio_template_9x16.png")
 
-# Full-screen mobile safe layout: Headline on top (clear of right-edge icons), animated image lower
-SLOT_NEWS: Tuple[int, int, int, int] = (28, 276, 616, 510)
-SLOT_PHOTO: Tuple[int, int, int, int] = (28, 530, 692, 995)
+# Full-screen mobile safe layout:
+# SLOT_NEWS sits slightly lower inside the upper purple box below the red BREAKING NEWS banner
+# SLOT_PHOTO fills the lower gold-bordered visual frame cleanly
+SLOT_NEWS: Tuple[int, int, int, int] = (28, 376, 620, 616)
+SLOT_PHOTO: Tuple[int, int, int, int] = (26, 650, 694, 1086)
 
 LOCAL_SOURCE_CANDIDATES = [
     "top50.json",
@@ -789,7 +791,7 @@ def build_headline_card(
     draw = ImageDraw.Draw(card)
 
     pad_x = 24
-    top_margin = 34
+    top_margin = 44
     bottom_margin = 16
     inner_w = box_w - pad_x * 2
     inner_h = box_h - top_margin - bottom_margin
@@ -805,7 +807,7 @@ def build_headline_card(
     if counter_txt:
         cbbox = draw.textbbox((0, 0), counter_txt, font=counter_font)
         cw = cbbox[2] - cbbox[0]
-        draw.text((box_w - cw - 18, 10), counter_txt, font=counter_font, fill=(245, 200, 75, 255))
+        draw.text((box_w - cw - 18, 12), counter_txt, font=counter_font, fill=(245, 200, 75, 255))
 
     headline_clean = clean_display_text(headline)
     chosen_size = 27
