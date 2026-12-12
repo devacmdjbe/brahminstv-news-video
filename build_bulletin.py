@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """
 ============================================================================
-BRAHMINS TV — VIRAL NEWS BULLETIN BUILDER (build_bulletin.py)
+BRAHMINS TV — VIRAL VISUAL-TREAT BULLETIN BUILDER (build_bulletin.py)
 ============================================================================
 MANDATORY CODE GENERATION & MAINTENANCE RULES:
-  1. NO SILENT DROPS OR FATAL WINDOW ABORTS: Never stop or raise a fatal
-     error because an 11-hour window or fresh-pool filter has zero items;
-     automatically fall back to live feeds / archive stories so a full
-     bulletin video is built and published.
-  2. PRESERVE WORKING MULTI-PAGE FACEBOOK ROUTING & ALL TARGETS: Keep
-     manifest and video output compatible with 8-page Facebook distribution
-     via /api/social-publish, Instagram, Brahmins TV LinkedIn, and YouTube.
+  1. ZERO DUMMY 8-SECOND PLACEHOLDER VIDEOS: Never generate a generic
+     fallback card when real news stories are unavailable; exit cleanly (0)
+     without writing a dummy MP4 so nothing fake ever posts.
+  2. EVERY CARD MUST HAVE A REAL IMAGE: Resolve direct image URLs, Google
+     Drive links, and Brahmins TV news-shot-image endpoints; skip any story
+     whose image fails to download so every card delivers a visual treat.
+  3. DYNAMIC TOP-N TITLE: Automatically name the bulletin TOP 25, TOP 20, or
+     TOP {N} based on the exact count of finalized flash news items (up to 25).
 ============================================================================
 """
 
@@ -21,17 +22,18 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen
 
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
 
 IST = timezone(timedelta(hours=5, minutes=30))
-BULLETIN_WINDOW_HOURS = float(os.getenv("BULLETIN_WINDOW_HOURS", "11.0"))
-MAX_EVENT_AGE_HOURS = float(os.getenv("MAX_EVENT_AGE_HOURS", "11.0"))
-TARGET_MAX_ITEMS = int(os.getenv("TARGET_MAX_ITEMS", "20"))
+BULLETIN_WINDOW_HOURS = float(os.getenv("BULLETIN_WINDOW_HOURS", "14.0"))
+MAX_EVENT_AGE_HOURS = float(os.getenv("MAX_EVENT_AGE_HOURS", "24.0"))
+TARGET_MAX_ITEMS = int(os.getenv("TARGET_MAX_ITEMS", "25"))
 WIDTH = 720
 HEIGHT = 1280
 FPS = 24
@@ -62,34 +64,60 @@ VOICES = [
     os.getenv("TTS_VOICE_5", "en-US-GuyNeural"),
 ]
 
-CARD_THEMES = [
-    {"bg": (14, 18, 32), "accent": (255, 69, 58), "tag_bg": (255, 69, 58), "tag_fg": (255, 255, 255)},
-    {"bg": (12, 24, 28), "accent": (0, 212, 170), "tag_bg": (0, 168, 136), "tag_fg": (10, 20, 18)},
-    {"bg": (24, 14, 34), "accent": (255, 184, 0), "tag_bg": (255, 159, 10), "tag_fg": (20, 15, 5)},
-    {"bg": (15, 20, 38), "accent": (56, 189, 248), "tag_bg": (2, 132, 199), "tag_fg": (255, 255, 255)},
-    {"bg": (30, 15, 24), "accent": (251, 113, 133), "tag_bg": (225, 29, 72), "tag_fg": (255, 255, 255)},
+# Broadcast visual-treat palettes inspired by high-impact TV news graphics
+BROADCAST_STYLES = [
+    {
+        "mode": "split_studio",
+        "bg": (16, 12, 22),
+        "panel": (92, 16, 24),
+        "badge_bg": (225, 29, 46),
+        "badge_fg": (255, 255, 255),
+        "accent": (255, 204, 0),
+        "accent_fg": (15, 15, 15),
+    },
+    {
+        "mode": "full_bleed_poster",
+        "bg": (10, 14, 26),
+        "panel": (14, 20, 38),
+        "badge_bg": (255, 196, 0),
+        "badge_fg": (12, 12, 12),
+        "accent": (239, 68, 68),
+        "accent_fg": (255, 255, 255),
+    },
+    {
+        "mode": "live_lower_third",
+        "bg": (12, 18, 30),
+        "panel": (15, 23, 42),
+        "badge_bg": (220, 38, 38),
+        "badge_fg": (255, 255, 255),
+        "accent": (56, 189, 248),
+        "accent_fg": (10, 15, 25),
+    },
 ]
 
 VIRAL_KEYWORDS = {
-    "historic": 14,
-    "world record": 16,
+    "historic": 15,
+    "world record": 17,
     "championship": 15,
-    "final": 10,
-    "win": 9,
-    "wins": 9,
-    "victory": 11,
+    "champion": 14,
+    "gold": 12,
+    "final": 11,
+    "win": 10,
+    "wins": 10,
+    "victory": 12,
     "breakthrough": 14,
-    "massive": 10,
-    "shock": 11,
-    "alert": 10,
-    "live": 8,
+    "massive": 11,
+    "shock": 12,
+    "breaking": 12,
+    "alert": 11,
+    "live": 9,
     "launch": 9,
-    "india": 8,
-    "chennai": 7,
-    "tamil nadu": 7,
-    "billion": 9,
-    "crore": 8,
-    "first time": 13,
+    "india": 9,
+    "chennai": 8,
+    "tamil nadu": 8,
+    "billion": 10,
+    "crore": 9,
+    "first time": 14,
 }
 
 BORING_PENALTY_TERMS = [
@@ -134,7 +162,12 @@ def parse_dt(val) -> datetime | None:
         return dt.astimezone(IST)
     except Exception:
         pass
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%d-%m-%Y %H:%M", "%a, %d %b %Y %H:%M:%S %z"):
+    for fmt in (
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%d-%m-%Y %H:%M",
+        "%a, %d %b %Y %H:%M:%S %z",
+    ):
         try:
             dt = datetime.strptime(s, fmt)
             if dt.tzinfo is None:
@@ -199,6 +232,50 @@ def _extract_list_from_payload(payload) -> list:
     return []
 
 
+def _extract_drive_id(url: str) -> str:
+    s = str(url or "").strip()
+    if not s:
+        return ""
+    m1 = re.search(r"/d/([a-zA-Z0-9_-]+)", s)
+    if m1:
+        return m1.group(1)
+    m2 = re.search(r"[?&]id=([a-zA-Z0-9_-]+)", s)
+    if m2:
+        return m2.group(1)
+    return ""
+
+
+def _build_image_candidates(r: dict, story_id: str) -> list[str]:
+    candidates = []
+    if story_id and re.match(r"^BTV-", story_id, re.I):
+        candidates.append(f"https://www.brahminstv.com/news-shot-image/?storyKey={quote(story_id)}")
+
+    raw_urls = [
+        r.get("image"),
+        r.get("image_url"),
+        r.get("imageUrl"),
+        r.get("urlToImage"),
+        r.get("thumbnail"),
+        r.get("img"),
+        r.get("instagram_image_url"),
+    ]
+    for raw in raw_urls:
+        u = str(raw or "").strip()
+        if not u:
+            continue
+        drive_id = _extract_drive_id(u)
+        if drive_id:
+            for d_url in (
+                f"https://lh3.googleusercontent.com/d/{drive_id}",
+                f"https://drive.google.com/uc?export=download&id={drive_id}",
+            ):
+                if d_url not in candidates:
+                    candidates.append(d_url)
+        if u not in candidates:
+            candidates.append(u)
+    return candidates
+
+
 def _normalize_record(idx: int, r: dict, ref_dt: datetime) -> dict | None:
     if not isinstance(r, dict):
         return None
@@ -214,22 +291,16 @@ def _normalize_record(idx: int, r: dict, ref_dt: datetime) -> dict | None:
     event_dt, event_verified = extract_event_dt(r, pub_dt, ref_dt)
     event_age_h = max(0.0, (ref_dt - event_dt).total_seconds() / 3600.0) if event_dt else 6.0
     pub_age_h = max(0.0, (ref_dt - pub_dt).total_seconds() / 3600.0) if pub_dt else event_age_h
-    img_url = (
-        r.get("image")
-        or r.get("image_url")
-        or r.get("urlToImage")
-        or r.get("thumbnail")
-        or r.get("img")
-        or ""
-    ).strip()
-    category = clean_text(r.get("category") or r.get("section") or r.get("tag") or "TOP NEWS").upper()
-    story_id = str(r.get("id") or r.get("story_id") or r.get("guid") or r.get("url") or f"BTV-{idx + 1}")
+    story_id = str(r.get("id") or r.get("story_id") or r.get("newsId") or r.get("guid") or r.get("url") or f"BTV-{idx + 1}")
+    img_candidates = _build_image_candidates(r, story_id)
+    category = clean_text(r.get("category") or r.get("section") or r.get("tag") or "BREAKING NEWS").upper()
     return {
         "story_id": story_id,
         "title": title,
         "summary": summary,
         "category": category,
-        "image_url": img_url,
+        "image_url": img_candidates[0] if img_candidates else "",
+        "image_candidates": img_candidates,
         "published_at": pub_dt.isoformat() if pub_dt else "",
         "event_at": event_dt.isoformat() if event_dt else "",
         "event_verified": event_verified,
@@ -244,6 +315,7 @@ def fetch_published_pool(ref_dt: datetime) -> list[dict]:
         raw = load_json_safe(path, None)
         extracted = _extract_list_from_payload(raw)
         if extracted:
+            print(f"[FILE] Loaded {len(extracted)} entries from {path}")
             records.extend(extracted)
 
     urls = []
@@ -264,14 +336,15 @@ def fetch_published_pool(ref_dt: datetime) -> list[dict]:
                 if extracted:
                     records.extend(extracted)
                     print(f"[FEED] Loaded {len(extracted)} raw entries from {url}")
-                    break
         except Exception as exc:
             print(f"[FEED] Skipped {url}: {exc}")
 
     all_normalized = []
+    seen_ids = set()
     for idx, r in enumerate(records):
         norm = _normalize_record(idx, r, ref_dt)
-        if norm:
+        if norm and norm["story_id"] not in seen_ids:
+            seen_ids.add(norm["story_id"])
             all_normalized.append(norm)
 
     recent_filtered = [
@@ -279,11 +352,11 @@ def fetch_published_pool(ref_dt: datetime) -> list[dict]:
         for it in all_normalized
         if it["pub_age_hours"] <= BULLETIN_WINDOW_HOURS and it["event_age_hours"] <= MAX_EVENT_AGE_HOURS
     ]
-    if recent_filtered:
+    if len(recent_filtered) >= 5:
         return recent_filtered
 
     print(
-        f"[WARN] No items within {BULLETIN_WINDOW_HOURS}h window; falling back to {len(all_normalized)} available stories."
+        f"[INFO] Recent window had {len(recent_filtered)} items; widening pool to {len(all_normalized)} available stories."
     )
     return all_normalized
 
@@ -320,8 +393,8 @@ def score_story(item: dict) -> float:
         if re.search(rf"\b{re.escape(kw)}\b", blob):
             kw_pts += pts
     score += min(30.0, kw_pts)
-    if item.get("image_url"):
-        score += 10.0
+    if item.get("image_candidates"):
+        score += 15.0
     for term in BORING_PENALTY_TERMS:
         if term in blob:
             score -= 18.0
@@ -331,23 +404,22 @@ def score_story(item: dict) -> float:
 def make_viral_title(item: dict, is_hook: bool, slot_name: str, dt: datetime) -> str:
     base = re.sub(r"\s*[-|–]\s*[A-Za-z0-9 .&]+$", "", item["title"]).strip()
     words = base.split()
-    if len(words) > 11:
-        base = " ".join(words[:11]) + "..."
-    stamp = dt.strftime("%d %b %I:%M %p IST")
+    if len(words) > 12:
+        base = " ".join(words[:12]) + "..."
     if is_hook:
-        return f"VIRAL ALERT ({slot_name} • {stamp}): {base.upper()}"
+        return f"BREAKING: {base.upper()}"
     return base
 
 
-def build_narration_script(item: dict, is_hook: bool, slot_name: str) -> str:
+def build_narration_script(item: dict, is_hook: bool, slot_name: str, total_count: int) -> str:
     t = item["title"].rstrip(".!?")
     s = item["summary"].rstrip(".!?")
     if s.lower() == t.lower() or len(s) < len(t) + 10:
-        body = f"{t}. Stay tuned to Brahmins TV for live updates on this developing story."
+        body = f"{t}. Stay tuned to Brahmins TV for live updates."
     else:
         body = f"{t}. {s}."
     if is_hook:
-        return f"Leading your Brahmins TV {slot_name.lower()} viral bulletin right now: {body}"
+        return f"Welcome to Brahmins TV Top {total_count} {slot_name.lower()} viral news update. Leading right now: {body}"
     return body
 
 
@@ -385,28 +457,60 @@ def wrap_text_all_words(draw: ImageDraw.ImageDraw, text: str, font, max_width: i
     return lines
 
 
-def download_image(url: str, out_path: str) -> bool:
-    if not url:
-        return False
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        return False
-    try:
-        req = Request(url, headers={"User-Agent": "Mozilla/5.0 BTV-VisualBot/2.0"})
-        with urlopen(req, timeout=12) as resp:
-            ctype = (resp.headers.get("Content-Type") or "").lower()
-            if "image" not in ctype and not parsed.path.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
-                return False
-            data = resp.read()
-            if len(data) < 4000:
-                return False
-            with open(out_path, "wb") as f:
-                f.write(data)
-        with Image.open(out_path) as im:
-            im.verify()
-        return True
-    except Exception:
-        return False
+def download_best_image(candidates: list[str], out_path: str) -> str:
+    for url in candidates:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https"):
+            continue
+        try:
+            req = Request(url, headers={"User-Agent": "Mozilla/5.0 BTV-VisualBot/2.0"})
+            with urlopen(req, timeout=12) as resp:
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if "image" not in ctype and not parsed.path.lower().endswith(
+                    (".jpg", ".jpeg", ".png", ".webp")
+                ):
+                    continue
+                data = resp.read()
+                if len(data) < 4000:
+                    continue
+                with open(out_path, "wb") as f:
+                    f.write(data)
+            with Image.open(out_path) as im:
+                im.verify()
+            with Image.open(out_path) as im2:
+                if im2.width < 160 or im2.height < 160:
+                    continue
+            return url
+        except Exception:
+            continue
+    return ""
+
+
+def _fit_cover_image(im: Image.Image, target_w: int, target_h: int) -> Image.Image:
+    src_ratio = im.width / max(1, im.height)
+    tgt_ratio = target_w / max(1, target_h)
+    if src_ratio > tgt_ratio:
+        new_h = target_h
+        new_w = max(1, int(new_h * src_ratio))
+    else:
+        new_w = target_w
+        new_h = max(1, int(new_w / max(0.01, src_ratio)))
+    resized = im.resize((new_w, new_h), Image.Resampling.LANCZOS)
+    left = max(0, (new_w - target_w) // 2)
+    top = max(0, (new_h - target_h) // 4)
+    return resized.crop((left, top, left + target_w, top + target_h))
+
+
+def _apply_bottom_gradient(canvas: Image.Image, start_y: int, end_y: int, color: tuple[int, int, int]):
+    overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    odraw = ImageDraw.Draw(overlay)
+    span = max(1, end_y - start_y)
+    for y in range(start_y, end_y):
+        ratio = (y - start_y) / span
+        alpha = int(min(245, (ratio ** 1.35) * 245))
+        odraw.line([(0, y), (WIDTH, y)], fill=(color[0], color[1], color[2], alpha))
+    merged = Image.alpha_composite(canvas.convert("RGBA"), overlay)
+    canvas.paste(merged.convert("RGB"))
 
 
 def render_story_card(
@@ -415,75 +519,101 @@ def render_story_card(
     total: int,
     slot_name: str,
     dt: datetime,
-    img_path: str | None,
+    img_path: str,
     out_jpg: str,
 ):
-    theme = CARD_THEMES[idx % len(CARD_THEMES)]
-    canvas = Image.new("RGB", (WIDTH, HEIGHT), theme["bg"])
-    draw = ImageDraw.Draw(canvas)
-    top_label = f"BRAHMINS TV • {slot_name} VIRAL ({idx + 1}/{total})"
+    style = BROADCAST_STYLES[idx % len(BROADCAST_STYLES)]
+    canvas = Image.new("RGB", (WIDTH, HEIGHT), style["bg"])
+
+    with Image.open(img_path) as raw_im:
+        im = raw_im.convert("RGB")
+        if style["mode"] == "split_studio":
+            # Top 58% crisp full-bleed photo + deep studio lower-third panel
+            photo_h = 740
+            cover = _fit_cover_image(im, WIDTH, photo_h)
+            canvas.paste(cover, (0, 0))
+            _apply_bottom_gradient(canvas, 520, photo_h, style["panel"])
+            draw = ImageDraw.Draw(canvas)
+            draw.rectangle([0, photo_h, WIDTH, HEIGHT], fill=style["panel"])
+            draw.rectangle([0, photo_h - 6, WIDTH, photo_h + 4], fill=style["accent"])
+        else:
+            # Full-bleed vertical poster with cinematic gradient overlay
+            cover = _fit_cover_image(im, WIDTH, HEIGHT)
+            cover = ImageEnhance.Contrast(cover).enhance(1.08)
+            canvas.paste(cover, (0, 0))
+            _apply_bottom_gradient(canvas, 460, HEIGHT, style["bg"])
+            draw = ImageDraw.Draw(canvas)
+
+    # Top broadcast header bar: LIVE pill + BREAKING NEWS / TOP N counter
+    f_live = load_font(20, bold=True)
     f_badge = load_font(22, bold=True)
-    f_time = load_font(19, bold=False)
-    draw.rounded_rectangle([28, 28, WIDTH - 28, 78], radius=14, fill=theme["tag_bg"])
-    draw.text((44, 41), top_label, font=f_badge, fill=theme["tag_fg"])
-    time_str = dt.strftime("%d %b %Y • %I:%M %p IST")
-    draw.text((34, 90), time_str, font=f_time, fill=(210, 215, 225))
+    f_meta = load_font(19, bold=True)
 
-    vis_top = 128
-    vis_bottom = 820
-    vis_h = vis_bottom - vis_top
-    vis_w = WIDTH - 56
-    if img_path and os.path.exists(img_path):
-        try:
-            with Image.open(img_path) as raw_im:
-                im = raw_im.convert("RGB")
-                bg_blur = im.resize((vis_w, vis_h), Image.Resampling.LANCZOS).filter(ImageFilter.GaussianBlur(14))
-                bg_blur = ImageEnhance.Brightness(bg_blur).enhance(0.45)
-                scale = min(vis_w / max(1, im.width), vis_h / max(1, im.height))
-                nw, nh = max(1, int(im.width * scale)), max(1, int(im.height * scale))
-                fg = im.resize((nw, nh), Image.Resampling.LANCZOS)
-                composite = bg_blur.copy()
-                px = (vis_w - nw) // 2
-                py = (vis_h - nh) // 2
-                composite.paste(fg, (px, py))
-                canvas.paste(composite, (28, vis_top))
-        except Exception:
-            draw.rounded_rectangle([28, vis_top, WIDTH - 28, vis_bottom], radius=22, fill=(32, 38, 56))
-    else:
-        draw.rounded_rectangle([28, vis_top, WIDTH - 28, vis_bottom], radius=22, fill=(32, 38, 56))
+    # Dark translucent top pill backing for legibility over any photo
+    draw.rounded_rectangle([24, 24, WIDTH - 24, 82], radius=14, fill=(12, 14, 22))
+    # Red LIVE indicator
+    draw.rounded_rectangle([34, 34, 118, 72], radius=10, fill=(225, 29, 46))
+    draw.ellipse([44, 47, 56, 59], fill=(255, 255, 255))
+    draw.text((62, 41), "LIVE", font=f_live, fill=(255, 255, 255))
 
-    cat_text = item["category"][:22]
-    draw.rounded_rectangle(
-        [44, vis_bottom - 54, 44 + 12 * len(cat_text) + 28, vis_bottom - 14],
-        radius=12,
-        fill=theme["accent"],
-    )
-    draw.text((58, vis_bottom - 46), cat_text, font=load_font(20, bold=True), fill=(15, 15, 15))
+    # Yellow/Accent BREAKING NEWS badge
+    badge_txt = "BREAKING NEWS" if idx == 0 else f"TOP {total} • #{idx + 1}"
+    draw.rounded_rectangle([128, 34, 342, 72], radius=10, fill=style["accent"])
+    draw.text((142, 40), badge_txt, font=f_live, fill=style["accent_fg"])
 
+    # Right-aligned brand + slot
+    brand_txt = f"BTV {slot_name}"
+    draw.text((WIDTH - 195, 41), brand_txt, font=f_meta, fill=(240, 244, 250))
+
+    # Timestamp & category chip above lower-third headline
+    y_cursor = 768 if style["mode"] == "split_studio" else 730
+    cat_label = item["category"][:22]
+    chip_w = min(WIDTH - 64, 13 * len(cat_label) + 34)
+    draw.rounded_rectangle([32, y_cursor, 32 + chip_w, y_cursor + 38], radius=8, fill=style["badge_bg"])
+    draw.text((46, y_cursor + 7), cat_label, font=load_font(20, bold=True), fill=style["badge_fg"])
+
+    time_txt = dt.strftime("%d %b %Y • %I:%M %p IST")
+    draw.text((32 + chip_w + 16, y_cursor + 8), time_txt, font=load_font(19, bold=False), fill=(225, 230, 240))
+
+    # Main high-impact headline
+    y_cursor += 54
     headline = item["viral_title"] if idx == 0 else item["title"]
-    font_size = 38 if idx == 0 else 34
+    font_size = 42 if idx == 0 else 38
     f_head = load_font(font_size, bold=True)
     lines = wrap_text_all_words(draw, headline, f_head, WIDTH - 64)
-    while len(lines) > 4 and font_size > 24:
+    while len(lines) > 4 and font_size > 26:
         font_size -= 2
         f_head = load_font(font_size, bold=True)
         lines = wrap_text_all_words(draw, headline, f_head, WIDTH - 64)
-    y = vis_bottom + 24
-    line_step = font_size + 8
-    for line in lines[:5]:
-        draw.text((32, y), line, font=f_head, fill=(255, 255, 255))
-        y += line_step
 
-    f_sub = load_font(23, bold=False)
+    for line in lines[:4]:
+        # Subtle drop shadow for crisp readability
+        draw.text((34, y_cursor + 2), line, font=f_head, fill=(0, 0, 0))
+        draw.text((32, y_cursor), line, font=f_head, fill=(255, 255, 255))
+        y_cursor += font_size + 10
+
+    # Summary lines
+    y_cursor += 10
+    f_sub = load_font(24, bold=False)
     sub_lines = wrap_text_all_words(draw, item["summary"], f_sub, WIDTH - 64)
-    y += 10
     for sline in sub_lines[:3]:
-        if y + 28 > HEIGHT - 24:
+        if y_cursor + 32 > HEIGHT - 74:
             break
-        draw.text((32, y), sline, font=f_sub, fill=(195, 203, 218))
-        y += 29
+        draw.text((32, y_cursor), sline, font=f_sub, fill=(220, 226, 238))
+        y_cursor += 31
 
-    canvas.save(out_jpg, "JPEG", quality=86, optimize=True)
+    # Bottom broadcast footer bar
+    draw.rectangle([0, HEIGHT - 56, WIDTH, HEIGHT], fill=(10, 12, 18))
+    draw.rectangle([32, HEIGHT - 46, 228, HEIGHT - 12], fill=style["accent"])
+    draw.text((46, HEIGHT - 40), "BRAHMINS TV", font=load_font(20, bold=True), fill=style["accent_fg"])
+    draw.text(
+        (244, HEIGHT - 39),
+        f"FLASH UPDATE {idx + 1} OF {total} • BRAHMINSTV.COM",
+        font=load_font(18, bold=True),
+        fill=(235, 240, 248),
+    )
+
+    canvas.save(out_jpg, "JPEG", quality=88, optimize=True)
 
 
 async def synth_tts(text: str, voice: str, out_mp3: str) -> bool:
@@ -517,7 +647,7 @@ def probe_duration(media_path: str) -> float:
 
 
 def build_clip_mp4(jpg_path: str, mp3_path: str | None, out_mp4: str, idx: int) -> float:
-    zoom_speed = 0.0008 if idx == 0 else 0.0005
+    zoom_speed = 0.0009 if idx == 0 else 0.0005
     if mp3_path and os.path.exists(mp3_path):
         dur = probe_duration(mp3_path) + 0.35
         frames = max(24, int(math.ceil(dur * FPS)))
@@ -559,7 +689,7 @@ def build_clip_mp4(jpg_path: str, mp3_path: str | None, out_mp4: str, idx: int) 
             out_mp4,
         ]
     else:
-        dur = 7.0 if idx == 0 else 5.5
+        dur = 6.5 if idx == 0 else 5.0
         frames = int(dur * FPS)
         vf = (
             f"zoompan=z='min(zoom+{zoom_speed},1.14)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
@@ -646,6 +776,10 @@ def main():
     dt = now_ist()
     slot = slot_label_ist(dt)
     pool = fetch_published_pool(dt)
+    if not pool:
+        print("[SKIP] No news items available from feeds or files; skipping dummy video generation.")
+        sys.exit(0)
+
     used_data = load_json_safe(USED_HEADLINES_FILE, {"used_ids": [], "used_titles": []})
     used_ids = set(used_data.get("used_ids") or [])
     used_titles = {t.lower().strip() for t in (used_data.get("used_titles") or [])}
@@ -655,7 +789,7 @@ def main():
         for it in pool
         if it["story_id"] not in used_ids and it["title"].lower().strip() not in used_titles
     ]
-    if not fresh_pool:
+    if len(fresh_pool) < 5:
         fresh_pool = pool
 
     scored = []
@@ -666,54 +800,55 @@ def main():
         scored.append(it_copy)
     scored.sort(key=lambda x: x["viral_score"], reverse=True)
 
-    selected = []
-    if scored:
-        hook_candidate = scored[0]
-        hook_candidate["viral_title"] = make_viral_title(hook_candidate, True, slot, dt)
-        hook_candidate["narration"] = build_narration_script(hook_candidate, True, slot)
-        hook_candidate["is_hook"] = True
-        selected.append(hook_candidate)
-
-    for cand in scored[1:]:
-        if len(selected) >= TARGET_MAX_ITEMS:
-            break
-        if is_duplicate_story(cand, selected):
-            continue
-        c_copy = dict(cand)
-        c_copy["viral_title"] = make_viral_title(c_copy, False, slot, dt)
-        c_copy["narration"] = build_narration_script(c_copy, False, slot)
-        c_copy["is_hook"] = False
-        selected.append(c_copy)
-
-    if not selected:
-        print("[WARN] No scored items found; building fallback bulletin card so pipeline never aborts.")
-        selected = [
-            {
-                "story_id": f"BTV-FALLBACK-{int(dt.timestamp())}",
-                "title": "Brahmins TV Live News Bulletin",
-                "viral_title": f"VIRAL ALERT ({slot} • {dt.strftime('%d %b %I:%M %p IST')}): BRAHMINS TV LIVE NEWS BULLETIN",
-                "summary": "Stay tuned to Brahmins TV for continuous updates across news, business, and public affairs.",
-                "narration": "Leading your Brahmins TV bulletin right now: Stay tuned to Brahmins TV for continuous news updates.",
-                "category": "TOP NEWS",
-                "image_url": "",
-                "published_at": dt.isoformat(),
-                "event_at": dt.isoformat(),
-                "event_age_hours": 0.0,
-                "viral_score": 40.0,
-                "is_hook": True,
-            }
-        ]
-
     work_dir = tempfile.mkdtemp(prefix="btv_build_")
     rendered_items = []
     clip_paths = []
     total_dur = 0.0
+
     try:
-        for i, item in enumerate(selected):
-            img_local = os.path.join(work_dir, f"img_{i}.bin")
-            has_img = download_image(item.get("image_url", ""), img_local)
+        # Finalize up to TARGET_MAX_ITEMS (25) stories that each have a valid downloaded image
+        finalized = []
+        for cand in scored:
+            if len(finalized) >= TARGET_MAX_ITEMS:
+                break
+            if is_duplicate_story(cand, finalized):
+                continue
+            candidates = cand.get("image_candidates") or []
+            if not candidates:
+                continue
+            img_local = os.path.join(work_dir, f"img_{len(finalized)}.bin")
+            resolved_url = download_best_image(candidates, img_local)
+            if not resolved_url:
+                continue
+            c_copy = dict(cand)
+            c_copy["local_image_path"] = img_local
+            c_copy["resolved_image_url"] = resolved_url
+            finalized.append(c_copy)
+
+        if not finalized:
+            print("[SKIP] Zero stories with valid images could be downloaded; skipping dummy video generation.")
+            sys.exit(0)
+
+        final_count = len(finalized)
+        stamp = dt.strftime("%d %b %Y • %I:%M %p IST")
+        dynamic_bulletin_title = f"BRAHMINS TV • TOP {final_count} VIRAL NEWS ({slot} • {stamp})"
+
+        for i, item in enumerate(finalized):
+            is_hook = i == 0
+            item["is_hook"] = is_hook
+            item["viral_title"] = make_viral_title(item, is_hook, slot, dt)
+            item["narration"] = build_narration_script(item, is_hook, slot, final_count)
+
             jpg_path = os.path.join(work_dir, f"card_{i}.jpg")
-            render_story_card(item, i, len(selected), slot, dt, img_local if has_img else None, jpg_path)
+            render_story_card(
+                item,
+                i,
+                final_count,
+                slot,
+                dt,
+                item["local_image_path"],
+                jpg_path,
+            )
             mp3_path = os.path.join(work_dir, f"tts_{i}.mp3")
             voice = VOICES[i % len(VOICES)]
             tts_ok = asyncio.run(synth_tts(item["narration"], voice, mp3_path))
@@ -724,25 +859,28 @@ def main():
             rendered_items.append({
                 "rank": i + 1,
                 "story_id": item["story_id"],
-                "is_hook": item["is_hook"],
+                "is_hook": is_hook,
                 "viral_score": item["viral_score"],
                 "category": item["category"],
                 "title": item["title"],
                 "viral_title": item["viral_title"],
                 "summary": item["summary"],
                 "narration": item["narration"],
-                "image_url": item.get("image_url", ""),
+                "image_url": item["resolved_image_url"],
                 "published_at": item["published_at"],
                 "event_at": item["event_at"],
                 "event_age_hours": item["event_age_hours"],
                 "duration_seconds": round(dur, 2),
             })
+
         concat_clips(clip_paths, OUTPUT_MP4, work_dir)
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
     manifest = {
-        "bulletin_id": f"BTV-{slot}-{dt.strftime('%Y%m%d-%H%M')}",
+        "bulletin_id": f"BTV-TOP{len(rendered_items)}-{slot}-{dt.strftime('%Y%m%d-%H%M')}",
+        "bulletin_title": dynamic_bulletin_title,
+        "top_count": len(rendered_items),
         "slot": slot,
         "generated_at": dt.isoformat(),
         "window_hours": BULLETIN_WINDOW_HOURS,
@@ -754,7 +892,7 @@ def main():
         "items": rendered_items,
     }
     save_json_safe(MANIFEST_FILE, manifest)
-    print(f"[OK] Built {OUTPUT_MP4} ({len(rendered_items)} items, {total_dur:.1f}s) -> {MANIFEST_FILE}")
+    print(f"[OK] Built {dynamic_bulletin_title} -> {OUTPUT_MP4} ({len(rendered_items)} cards, {total_dur:.1f}s)")
 
 
 if __name__ == "__main__":
