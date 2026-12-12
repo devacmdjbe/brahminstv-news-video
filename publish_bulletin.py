@@ -61,7 +61,7 @@ LINKEDIN_ACCESS_TOKEN = (
     os.getenv("LINKEDIN_ACCESS_TOKEN", "").strip()
     or os.getenv("LI_ACCESS_TOKEN", "").strip()
 )
-LINKEDIN_VERSION = os.getenv("LINKEDIN_VERSION", "202504").strip()
+LINKEDIN_VERSION = os.getenv("LINKEDIN_VERSION", "202601").strip()
 BGP_MAIN_COMPANY_ID = (
     os.getenv("BGP_Main_Company_Id", "").strip()
     or os.getenv("LINKEDIN_ORG_URN", "").strip()
@@ -108,9 +108,13 @@ def http_json(
         hdrs.setdefault("Content-Type", "application/json")
         body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=body, headers=hdrs, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        txt = resp.read().decode("utf-8", errors="ignore")
-        return json.loads(txt) if txt.strip() else {"ok": True}
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            txt = resp.read().decode("utf-8", errors="ignore")
+            return json.loads(txt) if txt.strip() else {"ok": True}
+    except urllib.error.HTTPError as err:
+        err_txt = err.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"HTTP {err.code} ({err.reason}): {err_txt}") from err
 
 
 def get_release_video_url(manifest: dict | None = None) -> str:
@@ -189,13 +193,6 @@ def _parse_fb_pages_list(raw_json_str: str) -> list[dict]:
 
 
 def publish_facebook_pages(manifest: dict, caption: str, video_url: str) -> tuple[int, int]:
-    """
-    Sequentially posts bulletin video to up to 8 Facebook pages using each
-    page's dedicated token on Graph API v21.0 /videos, with per-page failure
-    isolation and 2.5s pacing. Falls back to /api/social-publish bridge if
-    no page JSON array is provided and SOCIAL_PUBLISH_SECRET is configured.
-    Returns (success_count, total_attempted).
-    """
     if not video_url:
         print("[SKIP] Facebook video_url missing")
         return 0, 0
@@ -350,7 +347,8 @@ def publish_linkedin_brahminstv(caption: str, video_path: str):
         print("[SKIP] LinkedIn Brahmins TV config or video missing")
         return
     try:
-        org_urn = f"urn:li:organization:{BGP_MAIN_COMPANY_ID.replace('urn:li:organization:', '').strip()}"
+        raw_id = BGP_MAIN_COMPANY_ID.replace("urn:li:organization:", "").strip()
+        org_urn = f"urn:li:organization:{raw_id}"
         file_size = os.path.getsize(video_path)
         headers = {
             "Authorization": f"Bearer {LINKEDIN_ACCESS_TOKEN}",
@@ -365,7 +363,6 @@ def publish_linkedin_brahminstv(caption: str, video_path: str):
                     "owner": org_urn,
                     "fileSizeBytes": file_size,
                     "uploadCaptions": False,
-                    "HA": False,
                 }
             },
             headers=headers,
@@ -387,12 +384,23 @@ def publish_linkedin_brahminstv(caption: str, video_path: str):
             },
             method="PUT",
         )
-        with urllib.request.urlopen(put_req, timeout=120):
-            pass
+        try:
+            with urllib.request.urlopen(put_req, timeout=120):
+                pass
+        except urllib.error.HTTPError as err:
+            err_txt = err.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"Upload PUT HTTP {err.code}: {err_txt}") from err
+
         http_json(
             "POST",
             "https://api.linkedin.com/rest/videos?action=finalizeUpload",
-            payload={"finalizeUploadRequest": {"video": video_urn, "uploadToken": "", "uploadedPartIds": []}},
+            payload={
+                "finalizeUploadRequest": {
+                    "video": video_urn,
+                    "uploadToken": "",
+                    "uploadedPartIds": [],
+                }
+            },
             headers=headers,
         )
         post_res = http_json(
@@ -413,7 +421,8 @@ def publish_linkedin_brahminstv(caption: str, video_path: str):
             },
             headers=headers,
         )
-        print(f"[OK] LinkedIn [Brahmins TV] -> {post_res.get('id', 'published')}")
+        post_id = post_res.get("id") or post_res.get("urn") or "published"
+        print(f"[OK] LinkedIn [Brahmins TV] -> {post_id}")
     except Exception as e:
         print(f"[ERR] LinkedIn [Brahmins TV]: {e}")
 
