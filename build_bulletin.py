@@ -1,17 +1,7 @@
 #!/usr/bin/env python3
 """
 ============================================================================
-BRAHMINS TV — RSS VIRAL VISUAL-TREAT BULLETIN BUILDER (build_bulletin.py)
-============================================================================
-- Pulls directly from live RSS feeds (plus optional RSS_FEEDS env var).
-- No strict clock/window blocks that choke the feed; always uses available
-  hot/viral RSS stories and skips dummy 8-second videos if empty.
-- Balanced hot & sensational mix: boosts viral/trending/breaking/tech/world/
-  science/business/human-interest stories while toning down excess politics,
-  cinema, and sports so the bulletin stays lively and varied.
-- Strict deduplication so no duplicate or near-duplicate stories repeat.
-- Every card requires a valid downloaded image; dynamic TOP {N} title based
-  on finalized flash items (up to 25).
+BRAHMINS TV — VIRAL VISUAL TREAT TOP NEWS BULLETIN BUILDER
 ============================================================================
 """
 
@@ -34,6 +24,7 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageFont
 
 IST = timezone(timedelta(hours=5, minutes=30))
 TARGET_MAX_ITEMS = int(os.getenv("TARGET_MAX_ITEMS", "25"))
+MAX_CLIP_SECONDS = float(os.getenv("MAX_CLIP_SECONDS", "7.5"))
 WIDTH = 720
 HEIGHT = 1280
 FPS = 24
@@ -68,33 +59,30 @@ VOICES = [
     os.getenv("TTS_VOICE_5", "en-US-GuyNeural"),
 ]
 
-BROADCAST_STYLES = [
+CARD_THEMES = [
     {
-        "mode": "split_studio",
-        "bg": (16, 12, 22),
-        "panel": (92, 16, 24),
+        "layout": "poster_hero",
+        "bg": (11, 14, 24),
         "badge_bg": (225, 29, 46),
         "badge_fg": (255, 255, 255),
-        "accent": (255, 204, 0),
-        "accent_fg": (15, 15, 15),
+        "pill_bg": (250, 204, 21),
+        "pill_fg": (15, 15, 15),
     },
     {
-        "mode": "full_bleed_poster",
-        "bg": (10, 14, 26),
-        "panel": (14, 20, 38),
-        "badge_bg": (255, 196, 0),
-        "badge_fg": (12, 12, 12),
-        "accent": (239, 68, 68),
-        "accent_fg": (255, 255, 255),
+        "layout": "clean_frame",
+        "bg": (15, 17, 26),
+        "badge_bg": (250, 204, 21),
+        "badge_fg": (15, 15, 15),
+        "pill_bg": (225, 29, 46),
+        "pill_fg": (255, 255, 255),
     },
     {
-        "mode": "live_lower_third",
-        "bg": (12, 18, 30),
-        "panel": (15, 23, 42),
-        "badge_bg": (220, 38, 38),
-        "badge_fg": (255, 255, 255),
-        "accent": (56, 189, 248),
-        "accent_fg": (10, 15, 25),
+        "layout": "bold_lower",
+        "bg": (10, 18, 28),
+        "badge_bg": (14, 165, 233),
+        "badge_fg": (10, 15, 25),
+        "pill_bg": (250, 204, 21),
+        "pill_fg": (15, 15, 15),
     },
 ]
 
@@ -138,63 +126,23 @@ BORING_WORDS = [
     "minutes of",
     "advisory",
     "quarterly results",
-    "stock market today",
     "sensex",
     "nifty",
 ]
 
 POLITICS_WORDS = [
-    "election",
-    "vote",
-    "voter",
-    "parliament",
-    "mla",
-    "mp",
-    "minister",
-    "bjp",
-    "congress",
-    "dmk",
-    "aiadmk",
-    "campaign",
-    "opposition",
-    "senate",
-    "democrat",
-    "republican",
-    "politician",
+    "election", "vote", "voter", "parliament", "mla", "mp", "minister",
+    "bjp", "congress", "dmk", "aiadmk", "campaign", "opposition", "senate",
 ]
 
 CINEMA_WORDS = [
-    "box office",
-    "movie",
-    "film",
-    "actor",
-    "actress",
-    "trailer",
-    "teaser",
-    "ott",
-    "bollywood",
-    "kollywood",
-    "tollywood",
-    "hollywood",
-    "celebrity",
-    "song",
-    "cinema",
+    "box office", "movie", "film", "actor", "actress", "trailer", "teaser",
+    "ott", "bollywood", "kollywood", "tollywood", "hollywood", "celebrity",
 ]
 
 SPORTS_WORDS = [
-    "cricket",
-    "football",
-    "soccer",
-    "match",
-    "ipl",
-    "test series",
-    "wicket",
-    "goal",
-    "tournament",
-    "league",
-    "coach",
-    "player",
-    "olympics",
+    "cricket", "football", "soccer", "match", "ipl", "wicket", "goal",
+    "tournament", "league", "player", "olympics",
 ]
 
 
@@ -203,7 +151,7 @@ def now_ist() -> datetime:
 
 
 def slot_label_ist(dt: datetime) -> str:
-    return "7AM VIRAL" if dt.hour < 13 else "7PM VIRAL"
+    return "MORNING" if dt.hour < 13 else "EVENING"
 
 
 def clean_text(text: str) -> str:
@@ -211,14 +159,15 @@ def clean_text(text: str) -> str:
         return ""
     s = re.sub(r"<!\[CDATA\[(.*?)\]\]>", r"\1", str(text), flags=re.S)
     s = re.sub(r"<[^>]+>", " ", s)
-    s = s.replace("&amp;", "&").replace("&quot;", '"').replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">")
+    s = (
+        s.replace("&amp;", "&")
+        .replace("&quot;", '"')
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+    )
     s = re.sub(r"\s+", " ", s).strip()
-    replacements = {
-        "Ballari": "Bellary",
-        "Mysuru": "Mysore",
-        "Bengaluru": "Bangalore",
-    }
-    for k, v in replacements.items():
+    for k, v in {"Ballari": "Bellary", "Mysuru": "Mysore", "Bengaluru": "Bangalore"}.items():
         s = re.sub(rf"\b{re.escape(k)}\b", v, s)
     return s
 
@@ -294,10 +243,7 @@ def fetch_rss_items(ref_dt: datetime) -> list[dict]:
             if not xml_bytes or len(xml_bytes) < 50:
                 continue
             root = ET.fromstring(xml_bytes)
-            entries = []
-            for el in root.iter():
-                if _local_name(el.tag) in ("item", "entry"):
-                    entries.append(el)
+            entries = [el for el in root.iter() if _local_name(el.tag) in ("item", "entry")]
 
             loaded_here = 0
             for e_idx, entry in enumerate(entries):
@@ -306,7 +252,7 @@ def fetch_rss_items(ref_dt: datetime) -> list[dict]:
                 link = ""
                 guid = ""
                 pub_raw = ""
-                cat = "HOT & VIRAL"
+                cat = "TRENDING"
                 raw_desc = ""
 
                 for ch in entry:
@@ -324,15 +270,15 @@ def fetch_rss_items(ref_dt: datetime) -> list[dict]:
                         guid = txt
                     elif ln in ("pubdate", "published", "updated") and not pub_raw:
                         pub_raw = txt
-                    elif ln == "category" and txt and cat == "HOT & VIRAL":
-                        cat = clean_text(txt).upper()[:22]
+                    elif ln == "category" and txt and cat == "TRENDING":
+                        cat = clean_text(txt).upper()[:18]
 
                 if len(title) < 10:
                     continue
                 if not summary:
                     summary = title
-                if len(summary) > 260:
-                    summary = summary[:257].rsplit(" ", 1)[0] + "..."
+                if len(summary) > 150:
+                    summary = summary[:147].rsplit(" ", 1)[0] + "..."
 
                 img_candidates = _extract_rss_image(entry, raw_desc)
                 if not img_candidates:
@@ -417,20 +363,16 @@ def classify_beat(blob: str) -> str:
 def score_hot_story(item: dict, idx_order: int) -> tuple[float, str]:
     blob = f"{item['title']} {item['summary']} {item['category']}".lower()
     beat = classify_beat(blob)
-
-    # Position boost for fresher items near top of RSS feed
     score = 50.0 + max(0.0, 15.0 - idx_order * 0.25)
 
     for kw, pts in HOT_VIRAL_WORDS.items():
         if re.search(rf"\b{re.escape(kw)}\b", blob):
             score += pts
 
-    # Punish dull/boring items heavily
     for bw in BORING_WORDS:
         if bw in blob:
             score -= 25.0
 
-    # Keep politics, cinema, and sports in check so everything stays mixed & hot
     if beat == "politics":
         score -= 18.0
     elif beat == "cinema":
@@ -443,23 +385,25 @@ def score_hot_story(item: dict, idx_order: int) -> tuple[float, str]:
     return round(score, 2), beat
 
 
-def make_headline(item: dict, is_hook: bool) -> str:
+def make_headline(item: dict) -> str:
     base = re.sub(r"\s*[-|–]\s*[A-Za-z0-9 .&']+$", "", item["title"]).strip()
     words = base.split()
-    if len(words) > 12:
-        base = " ".join(words[:12]) + "..."
-    if is_hook:
-        return f"HOT & VIRAL: {base.upper()}"
+    if len(words) > 10:
+        base = " ".join(words[:10]) + "..."
     return base
 
 
 def build_narration(item: dict, is_hook: bool, slot_label: str, total_n: int) -> str:
     t = item["title"].rstrip(".!?")
     s = item["summary"].rstrip(".!?")
-    body = t if (s.lower() == t.lower() or len(s) < len(t) + 8) else f"{t}. {s}."
+    if s.lower() == t.lower() or len(s) < 12:
+        line = t
+    else:
+        first_sentence = re.split(r"(?<=[.!?])\s+", s)[0].strip()
+        line = f"{t}. {first_sentence}" if first_sentence.lower() not in t.lower() else t
     if is_hook:
-        return f"Brahmins TV {slot_label} Top {total_n} viral visual bulletin. Here is what is trending hot right now: {body}"
-    return body
+        return f"Brahmins TV {slot_label} Viral Visual Treat Top {total_n} News Bulletin. {line}."
+    return f"{line}."
 
 
 def load_font(size: int, bold: bool = False):
@@ -502,7 +446,7 @@ def download_image(candidates: list[str], out_path: str) -> str:
         if parsed.scheme not in ("http", "https"):
             continue
         try:
-            req = Request(url, headers={"User-Agent": "Mozilla/5.0 BTV-VisualTreat/2.0"})
+            req = Request(url, headers={"User-Agent": "Mozilla/5.0 BTV-Bulletin/2.0"})
             with urlopen(req, timeout=12) as resp:
                 ctype = (resp.headers.get("Content-Type") or "").lower()
                 if "image" not in ctype and not parsed.path.lower().endswith(
@@ -510,14 +454,15 @@ def download_image(candidates: list[str], out_path: str) -> str:
                 ):
                     continue
                 data = resp.read()
-                if len(data) < 4000:
+                if len(data) < 5000:
                     continue
                 with open(out_path, "wb") as f:
                     f.write(data)
             with Image.open(out_path) as im:
                 im.verify()
             with Image.open(out_path) as im2:
-                if im2.width < 180 or im2.height < 180:
+                # Reject tiny/banner-like strips or low-res icons
+                if im2.width < 320 or im2.height < 180:
                     continue
             return url
         except Exception:
@@ -525,7 +470,8 @@ def download_image(candidates: list[str], out_path: str) -> str:
     return ""
 
 
-def _cover_crop(im: Image.Image, tw: int, th: int) -> Image.Image:
+def _smart_crop(im: Image.Image, tw: int, th: int) -> Image.Image:
+    # Overscan slightly so zoompan never exposes edges, biasing top/center to protect faces
     sr = im.width / max(1, im.height)
     tr = tw / max(1, th)
     if sr > tr:
@@ -536,7 +482,7 @@ def _cover_crop(im: Image.Image, tw: int, th: int) -> Image.Image:
         nh = max(1, int(nw / max(0.01, sr)))
     resized = im.resize((nw, nh), Image.Resampling.LANCZOS)
     left = max(0, (nw - tw) // 2)
-    top = max(0, (nh - th) // 4)
+    top = max(0, int((nh - th) * 0.22))
     return resized.crop((left, top, left + tw, top + th))
 
 
@@ -545,94 +491,53 @@ def _gradient_overlay(canvas: Image.Image, start_y: int, end_y: int, rgb: tuple[
     od = ImageDraw.Draw(ov)
     span = max(1, end_y - start_y)
     for y in range(start_y, end_y):
-        alpha = int(min(245, ((y - start_y) / span) ** 1.3 * 245))
+        alpha = int(min(248, ((y - start_y) / span) ** 1.25 * 248))
         od.line([(0, y), (WIDTH, y)], fill=(rgb[0], rgb[1], rgb[2], alpha))
     merged = Image.alpha_composite(canvas.convert("RGBA"), ov)
     canvas.paste(merged.convert("RGB"))
 
 
-def render_card(
-    item: dict,
-    idx: int,
-    total_n: int,
-    slot_label: str,
-    dt: datetime,
-    img_path: str,
-    out_jpg: str,
-):
-    style = BROADCAST_STYLES[idx % len(BROADCAST_STYLES)]
-    canvas = Image.new("RGB", (WIDTH, HEIGHT), style["bg"])
+def render_card(item: dict, idx: int, total_n: int, img_path: str, out_jpg: str):
+    theme = CARD_THEMES[idx % len(CARD_THEMES)]
+    canvas = Image.new("RGB", (WIDTH, HEIGHT), theme["bg"])
 
     with Image.open(img_path) as raw_im:
-        im = raw_im.convert("RGB")
-        if style["mode"] == "split_studio":
-            photo_h = 740
-            canvas.paste(_cover_crop(im, WIDTH, photo_h), (0, 0))
-            _gradient_overlay(canvas, 510, photo_h, style["panel"])
-            draw = ImageDraw.Draw(canvas)
-            draw.rectangle([0, photo_h, WIDTH, HEIGHT], fill=style["panel"])
-            draw.rectangle([0, photo_h - 6, WIDTH, photo_h + 4], fill=style["accent"])
-        else:
-            cover = ImageEnhance.Contrast(_cover_crop(im, WIDTH, HEIGHT)).enhance(1.08)
-            canvas.paste(cover, (0, 0))
-            _gradient_overlay(canvas, 450, HEIGHT, style["bg"])
-            draw = ImageDraw.Draw(canvas)
+        im = ImageEnhance.Contrast(raw_im.convert("RGB")).enhance(1.06)
+        cover = _smart_crop(im, WIDTH, HEIGHT)
+        canvas.paste(cover, (0, 0))
 
-    f_live = load_font(20, bold=True)
-    f_meta = load_font(19, bold=True)
+    _gradient_overlay(canvas, 560, HEIGHT, theme["bg"])
+    draw = ImageDraw.Draw(canvas)
 
-    draw.rounded_rectangle([24, 24, WIDTH - 24, 82], radius=14, fill=(12, 14, 22))
-    draw.rounded_rectangle([34, 34, 116, 72], radius=10, fill=(225, 29, 46))
-    draw.ellipse([44, 47, 56, 59], fill=(255, 255, 255))
-    draw.text((62, 41), "LIVE", font=f_live, fill=(255, 255, 255))
+    # Top sleek header strip: #rank + category + BTV
+    draw.rounded_rectangle([28, 28, WIDTH - 28, 76], radius=12, fill=(10, 12, 20))
+    draw.rounded_rectangle([38, 36, 134, 68], radius=8, fill=theme["pill_bg"])
+    draw.text((50, 42), f"#{idx + 1} OF {total_n}", font=load_font(18, bold=True), fill=theme["pill_fg"])
 
-    badge_txt = "VIRAL TREAT" if idx == 0 else f"TOP {total_n} • #{idx + 1}"
-    draw.rounded_rectangle([126, 34, 348, 72], radius=10, fill=style["accent"])
-    draw.text((140, 40), badge_txt, font=f_live, fill=style["accent_fg"])
+    cat_txt = item["category"][:18]
+    draw.text((148, 42), cat_txt, font=load_font(18, bold=True), fill=(240, 244, 250))
+    draw.text((WIDTH - 145, 42), "BRAHMINS TV", font=load_font(18, bold=True), fill=(250, 204, 21))
 
-    draw.text((WIDTH - 210, 41), f"BTV {slot_label}", font=f_meta, fill=(240, 244, 250))
-
-    y = 768 if style["mode"] == "split_studio" else 730
-    cat_txt = item["category"][:20]
-    chip_w = min(WIDTH - 64, 13 * len(cat_txt) + 32)
-    draw.rounded_rectangle([32, y, 32 + chip_w, y + 38], radius=8, fill=style["badge_bg"])
-    draw.text((46, y + 7), cat_txt, font=load_font(20, bold=True), fill=style["badge_fg"])
-
-    stamp = dt.strftime("%d %b • %I:%M %p IST")
-    draw.text((32 + chip_w + 16, y + 8), stamp, font=load_font(19, bold=False), fill=(225, 230, 240))
-
-    y += 54
-    headline = item["viral_title"] if idx == 0 else item["title"]
-    fsize = 42 if idx == 0 else 38
-    f_head = load_font(fsize, bold=True)
-    lines = wrap_all_words(draw, headline, f_head, WIDTH - 64)
-    while len(lines) > 4 and fsize > 26:
-        fsize -= 2
-        f_head = load_font(fsize, bold=True)
-        lines = wrap_all_words(draw, headline, f_head, WIDTH - 64)
-
-    for line in lines[:4]:
+    # Crisp headline + single-line sub-kicker in lower third (no heavy text wall)
+    y = 835
+    f_head = load_font(42, bold=True)
+    head_lines = wrap_all_words(draw, item["viral_title"], f_head, WIDTH - 64)[:3]
+    for line in head_lines:
         draw.text((34, y + 2), line, font=f_head, fill=(0, 0, 0))
         draw.text((32, y), line, font=f_head, fill=(255, 255, 255))
-        y += fsize + 10
+        y += 50
 
-    y += 10
-    f_sub = load_font(24, bold=False)
-    for sline in wrap_all_words(draw, item["summary"], f_sub, WIDTH - 64)[:3]:
-        if y + 32 > HEIGHT - 74:
-            break
-        draw.text((32, y), sline, font=f_sub, fill=(220, 226, 238))
-        y += 31
+    y += 8
+    f_sub = load_font(23, bold=False)
+    sub_lines = wrap_all_words(draw, item["summary"], f_sub, WIDTH - 64)[:2]
+    for sline in sub_lines:
+        draw.text((32, y), sline, font=f_sub, fill=(215, 222, 235))
+        y += 30
 
-    draw.rectangle([0, HEIGHT - 56, WIDTH, HEIGHT], fill=(10, 12, 18))
-    draw.rectangle([32, HEIGHT - 46, 228, HEIGHT - 12], fill=style["accent"])
-    draw.text((46, HEIGHT - 40), "BRAHMINS TV", font=load_font(20, bold=True), fill=style["accent_fg"])
-    draw.text(
-        (244, HEIGHT - 39),
-        f"FLASH {idx + 1}/{total_n} • BRAHMINSTV.COM",
-        font=load_font(18, bold=True),
-        fill=(235, 240, 248),
-    )
+    # Slim progress bar at bottom
+    prog = max(0.04, (idx + 1) / max(1, total_n))
+    draw.rectangle([0, HEIGHT - 10, WIDTH, HEIGHT], fill=(25, 30, 44))
+    draw.rectangle([0, HEIGHT - 10, int(WIDTH * prog), HEIGHT], fill=theme["badge_bg"])
 
     canvas.save(out_jpg, "JPEG", quality=88, optimize=True)
 
@@ -641,7 +546,7 @@ async def synth_tts(text: str, voice: str, out_mp3: str) -> bool:
     try:
         import edge_tts
 
-        comm = edge_tts.Communicate(text=text, voice=voice)
+        comm = edge_tts.Communicate(text=text, voice=voice, rate="+12%")
         await comm.save(out_mp3)
         return os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 500
     except Exception:
@@ -662,18 +567,19 @@ def probe_duration(media_path: str) -> float:
         ]
         out = subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True).strip()
         val = float(out)
-        return val if val > 0.5 else 6.0
+        return val if val > 0.5 else 5.5
     except Exception:
-        return 6.0
+        return 5.5
 
 
 def build_clip(jpg_path: str, mp3_path: str | None, out_mp4: str, idx: int) -> float:
-    zoom_speed = 0.0009 if idx == 0 else 0.0005
+    zoom_speed = 0.0007 if idx % 2 == 0 else 0.0005
     if mp3_path and os.path.exists(mp3_path):
-        dur = probe_duration(mp3_path) + 0.35
+        raw_dur = probe_duration(mp3_path)
+        dur = min(MAX_CLIP_SECONDS, max(3.5, raw_dur + 0.25))
         frames = max(24, int(math.ceil(dur * FPS)))
         vf = (
-            f"zoompan=z='min(zoom+{zoom_speed},1.14)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+            f"zoompan=z='min(zoom+{zoom_speed},1.12)':x='iw/2-(iw/zoom/2)':y='ih/5-(ih/zoom/5)'"
             f":d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS},format=yuv420p"
         )
         cmd = [
@@ -681,13 +587,14 @@ def build_clip(jpg_path: str, mp3_path: str | None, out_mp4: str, idx: int) -> f
             "-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-crf", VIDEO_CRF,
             "-maxrate", VIDEO_MAXRATE, "-bufsize", VIDEO_BUFSIZE,
             "-c:a", "aac", "-b:a", AUDIO_BITRATE, "-ac", "1",
+            "-af", f"apad,atrim=0:{dur:.2f}",
             "-t", f"{dur:.2f}", "-movflags", "+faststart", out_mp4,
         ]
     else:
-        dur = 6.5 if idx == 0 else 5.0
+        dur = 5.5
         frames = int(dur * FPS)
         vf = (
-            f"zoompan=z='min(zoom+{zoom_speed},1.14)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+            f"zoompan=z='min(zoom+{zoom_speed},1.12)':x='iw/2-(iw/zoom/2)':y='ih/5-(ih/zoom/5)'"
             f":d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS},format=yuv420p"
         )
         cmd = [
@@ -746,7 +653,6 @@ def main():
         ranked.append(c)
     ranked.sort(key=lambda x: x["viral_score"], reverse=True)
 
-    # Soft caps per heavy beat so the bulletin stays a mixed hot & viral treat
     cap_per_heavy_beat = max(3, TARGET_MAX_ITEMS // 5)
     beat_counts = {"politics": 0, "cinema": 0, "sports": 0, "hot_mix": 0}
 
@@ -781,15 +687,15 @@ def main():
 
         final_n = len(finalized)
         stamp = dt.strftime("%d %b %Y • %I:%M %p IST")
-        bulletin_title = f"BRAHMINS TV • TOP {final_n} VIRAL VISUAL TREAT ({slot_label} • {stamp})"
+        bulletin_title = f"Viral Visual Treat Top {final_n} News Bulletin ({slot_label} • {stamp})"
 
         for i, item in enumerate(finalized):
             is_hook = i == 0
-            item["viral_title"] = make_headline(item, is_hook)
+            item["viral_title"] = make_headline(item)
             item["narration"] = build_narration(item, is_hook, slot_label, final_n)
 
             jpg_path = os.path.join(work_dir, f"card_{i}.jpg")
-            render_card(item, i, final_n, slot_label, dt, item["local_img"], jpg_path)
+            render_card(item, i, final_n, item["local_img"], jpg_path)
 
             mp3_path = os.path.join(work_dir, f"tts_{i}.mp3")
             voice = VOICES[i % len(VOICES)]
