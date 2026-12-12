@@ -6,12 +6,11 @@ BRAHMINS TV — VIRAL NEWS BULLETIN BUILDER (build_bulletin.py)
 MANDATORY CODE GENERATION & MAINTENANCE RULES:
   1. NO SILENT DROPS OR FATAL WINDOW ABORTS: Never stop or raise a fatal
      error because an 11-hour window or fresh-pool filter has zero items;
-     automatically fall back to available archive stories so a bulletin
-     video is always built and published.
-  2. VIRAL VISUAL TREAT & NO RIGID TEMPLATE LOCKS: Lead with the highest-
-     scoring viral/breaking story, render varied 9:16 cards with full word
-     wrapping and subtle motion, and keep MP4 size compact for smooth
-     multi-platform uploads.
+     automatically fall back to live feeds / archive stories so a full
+     bulletin video is built and published.
+  2. PRESERVE WORKING MULTI-PAGE FACEBOOK ROUTING & ALL TARGETS: Keep
+     manifest and video output compatible with 8-page Facebook distribution
+     via /api/social-publish, Instagram, Brahmins TV LinkedIn, and YouTube.
 ============================================================================
 """
 
@@ -47,6 +46,13 @@ TOP50_FILE = os.getenv("TOP50_FILE", "top50_latest.json")
 ARCHIVE_FILE = os.getenv("ARCHIVE_FILE", "news_archive.json")
 NEWS_ITEMS_FILE = os.getenv("NEWS_ITEMS_FILE", "news_items.json")
 ARCHIVE_FEED_URL = os.getenv("ARCHIVE_FEED_URL", "").strip()
+
+DEFAULT_FEED_URLS = [
+    "https://www.brahminstv.com/top50_latest.json",
+    "https://www.brahminstv.com/news_archive.json",
+    "https://www.brahminstv.com/api/news-archive",
+    "https://www.brahminstv.com/api/news",
+]
 
 VOICES = [
     os.getenv("TTS_VOICE_1", "en-IN-NeerjaNeural"),
@@ -183,14 +189,28 @@ def save_json_safe(path: str, data):
         json.dump(data, f, indent=2, ensure_ascii=False)
 
 
+def _extract_list_from_payload(payload) -> list:
+    if isinstance(payload, list):
+        return payload
+    if isinstance(payload, dict):
+        for k in ("items", "articles", "news", "data", "records", "stories", "results"):
+            if isinstance(payload.get(k), list):
+                return payload[k]
+    return []
+
+
 def _normalize_record(idx: int, r: dict, ref_dt: datetime) -> dict | None:
     if not isinstance(r, dict):
         return None
-    title = clean_text(r.get("title") or r.get("headline") or "")
+    title = clean_text(r.get("title") or r.get("headline") or r.get("name") or "")
     if len(title) < 8:
         return None
-    summary = clean_text(r.get("summary") or r.get("description") or r.get("content") or title)
-    pub_dt = parse_dt(r.get("published_at") or r.get("pubDate") or r.get("published") or r.get("created_at"))
+    summary = clean_text(
+        r.get("summary") or r.get("description") or r.get("content") or r.get("excerpt") or title
+    )
+    pub_dt = parse_dt(
+        r.get("published_at") or r.get("pubDate") or r.get("published") or r.get("created_at") or r.get("date")
+    )
     event_dt, event_verified = extract_event_dt(r, pub_dt, ref_dt)
     event_age_h = max(0.0, (ref_dt - event_dt).total_seconds() / 3600.0) if event_dt else 6.0
     pub_age_h = max(0.0, (ref_dt - pub_dt).total_seconds() / 3600.0) if pub_dt else event_age_h
@@ -199,9 +219,10 @@ def _normalize_record(idx: int, r: dict, ref_dt: datetime) -> dict | None:
         or r.get("image_url")
         or r.get("urlToImage")
         or r.get("thumbnail")
+        or r.get("img")
         or ""
     ).strip()
-    category = clean_text(r.get("category") or r.get("section") or "TOP NEWS").upper()
+    category = clean_text(r.get("category") or r.get("section") or r.get("tag") or "TOP NEWS").upper()
     story_id = str(r.get("id") or r.get("story_id") or r.get("guid") or r.get("url") or f"BTV-{idx + 1}")
     return {
         "story_id": story_id,
@@ -221,24 +242,31 @@ def fetch_published_pool(ref_dt: datetime) -> list[dict]:
     records = []
     for path in (TOP50_FILE, ARCHIVE_FILE, NEWS_ITEMS_FILE):
         raw = load_json_safe(path, None)
-        if isinstance(raw, dict):
-            for k in ("items", "articles", "news", "data"):
-                if isinstance(raw.get(k), list):
-                    records.extend(raw[k])
-                    break
-        elif isinstance(raw, list):
-            records.extend(raw)
-    if not records and ARCHIVE_FEED_URL:
+        extracted = _extract_list_from_payload(raw)
+        if extracted:
+            records.extend(extracted)
+
+    urls = []
+    for u in ([ARCHIVE_FEED_URL] + DEFAULT_FEED_URLS):
+        u = (u or "").strip()
+        if u and u not in urls:
+            urls.append(u)
+
+    for url in urls:
         try:
-            req = Request(ARCHIVE_FEED_URL, headers={"User-Agent": "BTV-Bulletin/2.0"})
+            req = Request(url, headers={"User-Agent": "BTV-Bulletin/2.0", "Accept": "application/json"})
             with urlopen(req, timeout=15) as resp:
-                payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
-                if isinstance(payload, dict):
-                    records.extend(payload.get("items") or payload.get("articles") or [])
-                elif isinstance(payload, list):
-                    records.extend(payload)
-        except Exception:
-            pass
+                raw_txt = resp.read().decode("utf-8", errors="ignore").strip()
+                if not raw_txt:
+                    continue
+                payload = json.loads(raw_txt)
+                extracted = _extract_list_from_payload(payload)
+                if extracted:
+                    records.extend(extracted)
+                    print(f"[FEED] Loaded {len(extracted)} raw entries from {url}")
+                    break
+        except Exception as exc:
+            print(f"[FEED] Skipped {url}: {exc}")
 
     all_normalized = []
     for idx, r in enumerate(records):
@@ -381,7 +409,15 @@ def download_image(url: str, out_path: str) -> bool:
         return False
 
 
-def render_story_card(item: dict, idx: int, total: int, slot_name: str, dt: datetime, img_path: str | None, out_jpg: str):
+def render_story_card(
+    item: dict,
+    idx: int,
+    total: int,
+    slot_name: str,
+    dt: datetime,
+    img_path: str | None,
+    out_jpg: str,
+):
     theme = CARD_THEMES[idx % len(CARD_THEMES)]
     canvas = Image.new("RGB", (WIDTH, HEIGHT), theme["bg"])
     draw = ImageDraw.Draw(canvas)
@@ -417,7 +453,11 @@ def render_story_card(item: dict, idx: int, total: int, slot_name: str, dt: date
         draw.rounded_rectangle([28, vis_top, WIDTH - 28, vis_bottom], radius=22, fill=(32, 38, 56))
 
     cat_text = item["category"][:22]
-    draw.rounded_rectangle([44, vis_bottom - 54, 44 + 12 * len(cat_text) + 28, vis_bottom - 14], radius=12, fill=theme["accent"])
+    draw.rounded_rectangle(
+        [44, vis_bottom - 54, 44 + 12 * len(cat_text) + 28, vis_bottom - 14],
+        radius=12,
+        fill=theme["accent"],
+    )
     draw.text((58, vis_bottom - 46), cat_text, font=load_font(20, bold=True), fill=(15, 15, 15))
 
     headline = item["viral_title"] if idx == 0 else item["title"]
