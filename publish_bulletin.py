@@ -4,20 +4,24 @@
 BRAHMINS TV — NEWS BULLETIN PUBLISHER (publish_bulletin.py)
 ============================================================================
 MANDATORY CODE GENERATION & MAINTENANCE RULES:
-  1. PRESERVE WORKING MULTI-PAGE FACEBOOK ROUTING: Route Facebook bulletin
-     video posts through https://www.brahminstv.com/api/social-publish using
-     SOCIAL_PUBLISH_SECRET (matching SDGC_CAMPAIGN_AUTOPOSTER) so all 8
-     Facebook pages receive the bulletin video without direct-token skips,
-     with fallback to FB_EXTRA_PAGES_JSON / FB_PAGE_ID if configured.
+  1. CONSOLIDATED 8-PAGE FACEBOOK ROUTING: Read FB_PAGES_JSON (or
+     FB_EXTRA_PAGES_JSON fallback), pair each page's dedicated token with
+     its matching page_id on Graph API v21.0 /videos with full caption/
+     description, isolate failures per page with a 2.5s delay between pages,
+     log every page's HTTP status and post_id or Graph error, and fail the
+     step only if 0 of 8 pages succeed (or bridge via /api/social-publish
+     when configured).
   2. NO SILENT DROPS OR BREAKING CHANGES: Keep Instagram Reels, Brahmins TV
-     LinkedIn, and YouTube Shorts/Video publishing intact alongside the
-     8-page Facebook distribution, and never abort over empty time windows.
+     LinkedIn, and YouTube publishing intact without letting one channel
+     silently drop or break the run.
 ============================================================================
 """
 
 import json
 import os
+import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -40,7 +44,10 @@ VIDEO_URL_ENV = (
 USED_HEADLINES_FILE = os.getenv("USED_HEADLINES_FILE", "used_bulletins.json").strip()
 USED_RETENTION_HOURS = float(os.getenv("USED_RETENTION_HOURS", "36.0"))
 
-FB_EXTRA_PAGES_JSON = os.getenv("FB_EXTRA_PAGES_JSON", "").strip()
+FB_PAGES_RAW = (
+    os.getenv("FB_PAGES_JSON", "").strip()
+    or os.getenv("FB_EXTRA_PAGES_JSON", "").strip()
+)
 INSTAGRAM_USER_ID = (
     os.getenv("INSTAGRAM_USER_ID", "").strip()
     or os.getenv("INSTAGRAM_BUSINESS_ID", "").strip()
@@ -65,16 +72,7 @@ YOUTUBE_REFRESH_TOKEN = os.getenv("YOUTUBE_REFRESH_TOKEN", "").strip()
 GITHUB_REPOSITORY = os.getenv("GITHUB_REPOSITORY", "devacmdjbe/brahminstv-news-video").strip()
 RELEASE_TAG = os.getenv("RELEASE_TAG", "latest-bulletin").strip()
 
-DEFAULT_FB_PAGES = [
-    {"id": "1267978813308436", "name": "Brahmins TV"},
-    {"id": "1331123116749309", "name": "Brahmins TV "},
-    {"id": "770204932852053", "name": "Brahmin Political Party"},
-    {"id": "115088250336361", "name": "GenNext Digital"},
-    {"id": "115221463259895", "name": "QA Jobs - Deva Job Portal"},
-    {"id": "109929903019181", "name": "JBEGlobal.com - HR Jobs"},
-    {"id": "203079413188964", "name": "JBEglobal.com - Quality - Manufacturing & Automobile Sector"},
-    {"id": "1386606181353788", "name": "JBEglobal.com - Job Portal"},
-]
+FB_INTER_PAGE_DELAY_SEC = 2.5
 
 
 def now_ist() -> datetime:
@@ -161,29 +159,70 @@ def build_caption(manifest: dict) -> str:
     return "\n".join(lines)
 
 
-def publish_facebook_via_bridge(manifest: dict, caption: str, video_url: str) -> bool:
-    if not SOCIAL_PUBLISH_SECRET or not video_url:
-        return False
+def _parse_fb_pages_list(raw_json_str: str) -> list[dict]:
+    if not raw_json_str:
+        return []
+    parsed = json.loads(raw_json_str)
+    if isinstance(parsed, dict) and isinstance(parsed.get("data"), list):
+        items = parsed["data"]
+    elif isinstance(parsed, dict):
+        items = [parsed]
+    elif isinstance(parsed, list):
+        items = parsed
+    else:
+        items = []
 
-    items = manifest.get("items") or []
-    lead_title = (
-        (items[0].get("viral_title") or items[0].get("title"))
-        if items
-        else (manifest.get("lead_story") or "Brahmins TV Bulletin")
-    )
-    news_id = str(manifest.get("bulletin_id") or f"BTV-BULLETIN-{int(time.time())}")
-    ts_ms = int(time.time() * 1000)
+    pages = []
+    for entry in items[:8]:
+        if not isinstance(entry, dict):
+            continue
+        page_id = str(entry.get("page_id") or entry.get("id") or "").strip()
+        token = str(entry.get("token") or entry.get("access_token") or "").strip()
+        page_name = str(entry.get("name") or page_id).strip()
+        if page_id and token:
+            pages.append({
+                "page_id": page_id,
+                "name": page_name,
+                "token": token,
+            })
+    return pages
 
-    page_posts = []
-    for idx, page in enumerate(DEFAULT_FB_PAGES):
-        page_posts.append({
-            "index": idx,
-            "pageId": page["id"],
-            "pageName": page["name"],
+
+def publish_facebook_pages(manifest: dict, caption: str, video_url: str) -> tuple[int, int]:
+    """
+    Sequentially posts bulletin video to up to 8 Facebook pages using each
+    page's dedicated token on Graph API v21.0 /videos, with per-page failure
+    isolation and 2.5s pacing. Falls back to /api/social-publish bridge if
+    no page JSON array is provided and SOCIAL_PUBLISH_SECRET is configured.
+    Returns (success_count, total_attempted).
+    """
+    if not video_url:
+        print("[SKIP] Facebook video_url missing")
+        return 0, 0
+
+    pages = []
+    if FB_PAGES_RAW:
+        try:
+            pages = _parse_fb_pages_list(FB_PAGES_RAW)
+        except Exception as exc:
+            print(f"[ERR] Failed parsing FB_PAGES_JSON / FB_EXTRA_PAGES_JSON: {exc}")
+
+    if not pages and SOCIAL_PUBLISH_SECRET:
+        items = manifest.get("items") or []
+        lead_title = (
+            (items[0].get("viral_title") or items[0].get("title"))
+            if items
+            else (manifest.get("lead_story") or "Brahmins TV Bulletin")
+        )
+        news_id = str(manifest.get("bulletin_id") or f"BTV-BULLETIN-{int(time.time())}")
+        payload = {
+            "idempotency_key": f"btv_bulletin_fb_{news_id}_{int(time.time() * 1000)}",
             "text_id": news_id,
-            "message": caption,
-            "videoUrl": video_url,
+            "mode": "btv_bulletin_video_8pages",
             "mediaType": "video",
+            "message": caption,
+            "actor": "brahminstv",
+            "videoUrl": video_url,
             "article": {
                 "newsId": news_id,
                 "title": lead_title,
@@ -191,88 +230,78 @@ def publish_facebook_via_bridge(manifest: dict, caption: str, video_url: str) ->
                 "url": "https://www.brahminstv.com",
                 "videoUrl": video_url,
             },
-        })
-
-    payload = {
-        "idempotency_key": f"btv_bulletin_fb_{news_id}_{ts_ms}",
-        "text_id": news_id,
-        "mode": "btv_bulletin_video_8pages",
-        "mediaType": "video",
-        "message": caption,
-        "actor": "brahminstv",
-        "videoUrl": video_url,
-        "article": {
-            "newsId": news_id,
-            "title": lead_title,
-            "summary": caption[:500],
-            "url": "https://www.brahminstv.com",
-            "videoUrl": video_url,
-        },
-        "pagePosts": page_posts,
-        "platforms": ["facebook"],
-    }
-
-    headers = {
-        "Content-Type": "application/json",
-        "User-Agent": "BrahminsTV-Bulletin-Publisher/2.0",
-        "x-social-publisher-secret": SOCIAL_PUBLISH_SECRET,
-        "x-actor": "brahminstv",
-    }
-
-    req = urllib.request.Request(
-        SOCIAL_PUBLISH_URL,
-        data=json.dumps(payload).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            status = resp.status
-            body = resp.read().decode("utf-8", errors="replace")
-            print(f"[FB-BRIDGE] HTTP {status}: {body}")
-            if 200 <= status < 300:
-                parsed = json.loads(body or "{}")
-                if parsed.get("fb_post_id") or parsed.get("fb_extra_posts") or parsed.get("ok"):
-                    return True
-    except Exception as e:
-        print(f"[ERR] Facebook bridge: {e}")
-    return False
-
-
-def publish_facebook_pages(manifest: dict, caption: str, video_url: str):
-    if not video_url:
-        print("[SKIP] Facebook video_url missing")
-        return
-    if publish_facebook_via_bridge(manifest, caption, video_url):
-        print("[OK] Facebook routed via /api/social-publish bridge")
-        return
-    if not FB_EXTRA_PAGES_JSON:
-        print("[SKIP] FB_EXTRA_PAGES_JSON not set and bridge not active")
-        return
-    pages = json.loads(FB_EXTRA_PAGES_JSON)
-    if isinstance(pages, dict) and isinstance(pages.get("data"), list):
-        pages = pages["data"]
-    elif isinstance(pages, dict):
-        pages = [pages]
-    for p in pages[:8]:
-        pid = p.get("id") or p.get("page_id")
-        token = p.get("access_token") or p.get("token")
-        name = p.get("name") or pid
-        if not pid or not token:
-            continue
+            "platforms": ["facebook"],
+        }
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "BrahminsTV-Bulletin-Publisher/2.0",
+            "x-social-publisher-secret": SOCIAL_PUBLISH_SECRET,
+            "x-actor": "brahminstv",
+        }
+        req = urllib.request.Request(
+            SOCIAL_PUBLISH_URL,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
         try:
-            url = f"https://graph.facebook.com/v21.0/{pid}/videos"
-            params = urllib.parse.urlencode({
-                "access_token": token,
-                "file_url": video_url,
-                "description": caption[:2000],
-            }).encode("utf-8")
-            req = urllib.request.Request(url, data=params, method="POST")
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                res = json.loads(resp.read().decode("utf-8", errors="ignore"))
-                print(f"[OK] Facebook [{name}] -> {res.get('id', 'posted')}")
-        except Exception as e:
-            print(f"[ERR] Facebook [{name}]: {e}")
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                status = resp.status
+                body = resp.read().decode("utf-8", errors="replace")
+                print(f"Bridge ({SOCIAL_PUBLISH_URL}) -> HTTP {status} {body}")
+                if 200 <= status < 300:
+                    data = json.loads(body or "{}")
+                    if data.get("fb_post_id") or data.get("fb_extra_posts") or data.get("ok"):
+                        return 1, 1
+        except urllib.error.HTTPError as err:
+            err_txt = err.read().decode("utf-8", errors="replace")
+            print(f"Bridge ({SOCIAL_PUBLISH_URL}) -> HTTP {err.code} {err_txt}")
+        except Exception as exc:
+            print(f"Bridge ({SOCIAL_PUBLISH_URL}) -> ERR {exc}")
+        return 0, 1
+
+    if not pages:
+        print("[SKIP] No valid 8-page Facebook entries found in FB_PAGES_JSON / FB_EXTRA_PAGES_JSON")
+        return 0, 0
+
+    success_count = 0
+    total = len(pages)
+    for idx, page in enumerate(pages):
+        pid = page["page_id"]
+        pname = page["name"]
+        ptoken = page["token"]
+        endpoint = f"https://graph.facebook.com/v21.0/{pid}/videos"
+        params = urllib.parse.urlencode({
+            "access_token": ptoken,
+            "file_url": video_url,
+            "description": caption,
+        }).encode("utf-8")
+        req = urllib.request.Request(endpoint, data=params, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                status = resp.status
+                raw_body = resp.read().decode("utf-8", errors="replace")
+                parsed = json.loads(raw_body) if raw_body.strip() else {}
+                post_id = parsed.get("id") or parsed.get("post_id") or ""
+                if 200 <= status < 300 and post_id:
+                    success_count += 1
+                    print(f"{pname} ({pid}) -> HTTP {status} post_id={post_id}")
+                elif 200 <= status < 300:
+                    success_count += 1
+                    print(f"{pname} ({pid}) -> HTTP {status} {raw_body}")
+                else:
+                    print(f"{pname} ({pid}) -> HTTP {status} {raw_body}")
+        except urllib.error.HTTPError as err:
+            err_body = err.read().decode("utf-8", errors="replace")
+            print(f"{pname} ({pid}) -> HTTP {err.code} {err_body}")
+        except Exception as exc:
+            print(f"{pname} ({pid}) -> ERR {exc}")
+
+        if idx < total - 1:
+            time.sleep(FB_INTER_PAGE_DELAY_SEC)
+
+    print(f"[FB SUMMARY] {success_count}/{total} Facebook pages succeeded.")
+    return success_count, total
 
 
 def publish_instagram_reel(caption: str, video_url: str):
@@ -489,11 +518,17 @@ def main():
     caption = build_caption(manifest)
     video_url = get_release_video_url(manifest)
     lead_title = items[0].get("viral_title") or items[0].get("title") or "Brahmins TV Bulletin"
-    publish_facebook_pages(manifest, caption, video_url)
+
+    fb_ok, fb_total = publish_facebook_pages(manifest, caption, video_url)
     publish_instagram_reel(caption, video_url)
     publish_linkedin_brahminstv(caption, video_path)
     publish_youtube(lead_title, caption, video_path)
     record_published_items(items, dt)
+
+    if fb_total > 0 and fb_ok == 0:
+        print("[ERR] 0 of configured Facebook pages succeeded.")
+        sys.exit(1)
+
     print(f"[OK] Published bulletin with {len(items)} items.")
 
 
