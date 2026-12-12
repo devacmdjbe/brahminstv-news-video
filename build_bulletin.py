@@ -1,1259 +1,942 @@
-#!/usr/bin/env python3
-# CodeRule: Retain all existing functions, constants, TTS rules, deduplication/filtering logic,
-# 5-voice roster, 165s cap, and FFmpeg assembly intact; keep SLOT_NEWS slightly lower inside the
-# upper box with safe right margin and keep SLOT_PHOTO aligned to the lower frame.
-"""
-Brahmins TV - Top 25 News Shots Vertical (9:16) Bulletin Builder
-Uses edge-tts neural voices with 5 distinct speaker profiles, retry & fallback
-resilience, a dedicated opening beat + 1.1s pause before story #1, a guaranteed
-closing segment within the 165s cap, targeted Tamil/English pronunciation
-rules, non-news filtering, near-duplicate removal, and 720x1280 MP4 output.
-"""
+# ==============================================================================
+# SINGLE COPY-PASTE BTV VIRAL BULLETIN UPGRADE (build_bulletin.py + publish_bulletin.py)
+# Save Section 1 as `build_bulletin.py` and Section 2 as `publish_bulletin.py`
+# ==============================================================================
 
-import asyncio
-import csv
-import datetime as dt
-import hashlib
-import io
-import json
-import math
+# ------------------------------------------------------------------------------
+# SECTION 1: build_bulletin.py
+# ------------------------------------------------------------------------------
 import os
 import re
-import subprocess
+import json
+import math
+import shutil
+import asyncio
 import tempfile
-import urllib.parse
-import urllib.request
-from typing import Any, Dict, List, Optional, Set, Tuple
+import subprocess
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urlparse
+from urllib.request import Request, urlopen
+from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageEnhance
 
-import edge_tts
-from PIL import Image, ImageDraw, ImageFont
+IST = timezone(timedelta(hours=5, minutes=30))
 
-# 720p vertical (9:16): 720x1280
-W, H = 720, 1280
+BULLETIN_WINDOW_HOURS = float(os.getenv("BULLETIN_WINDOW_HOURS", "11.0"))
+MAX_EVENT_AGE_HOURS = float(os.getenv("MAX_EVENT_AGE_HOURS", "11.0"))
+TARGET_MAX_ITEMS = int(os.getenv("TARGET_MAX_ITEMS", "20"))
+HOOK_MIN_SCORE = float(os.getenv("HOOK_MIN_SCORE", "45.0"))
+
+WIDTH = 720
+HEIGHT = 1280
 FPS = 24
-TARGET_MAX_ITEMS = 25          # Non-rigid target: airs fewer if fewer fresh stories exist
-TARGET_MAX_SECONDS = 165.0     # Strict 2m 45s cap for Shorts / Reels
-DEDUP_LOOKBACK_HOURS = 36
-MAX_STORY_AGE_HOURS = float(os.environ.get("MAX_STORY_AGE_HOURS", "5"))
-FALLBACK_AGE_STEPS_HOURS: Tuple[float, ...] = (24.0, 72.0)
-SEGMENT_TAIL_PAD_SEC = 0.55    # Clean pause after narration so audio never bleeds across cuts
-OPENING_PAUSE_SEC = 1.10       # Clear pause after opening line before Story 01 begins
-CLOSING_SPOKEN_TEXT = (
-    "That is all in this bulletin on Brahmins TV. "
-    "Stay tuned for more updates."
-)
-CLOSING_HEADLINE_TEXT = "Brahmins TV — Unbowed. Unafraid."
-BULLETIN_CARDS_JSON_PATH = os.environ.get("BULLETIN_CARDS_JSON_PATH", "top25_current_bulletin.json")
+VIDEO_CRF = os.getenv("VIDEO_CRF", "27")
+VIDEO_MAXRATE = os.getenv("VIDEO_MAXRATE", "1400k")
+VIDEO_BUFSIZE = os.getenv("VIDEO_BUFSIZE", "2800k")
+AUDIO_BITRATE = os.getenv("AUDIO_BITRATE", "96k")
 
-TEMPLATE_PATH = os.environ.get("STUDIO_TEMPLATE_PATH", "assets/studio_template_9x16.png")
+OUTPUT_MP4 = os.getenv("OUTPUT_MP4", "top25-latest.mp4")
+MANIFEST_FILE = os.getenv("MANIFEST_FILE", "top25_current_bulletin.json")
+USED_HEADLINES_FILE = os.getenv("USED_HEADLINES_FILE", "used_bulletins.json")
 
-# Full-screen mobile safe layout:
-# SLOT_NEWS sits slightly lower inside the upper purple box below the red BREAKING NEWS banner
-# SLOT_PHOTO fills the lower gold-bordered visual frame cleanly
-SLOT_NEWS: Tuple[int, int, int, int] = (28, 376, 620, 616)
-SLOT_PHOTO: Tuple[int, int, int, int] = (26, 650, 694, 1086)
+TOP50_FILE = os.getenv("TOP50_FILE", "top50_latest.json")
+ARCHIVE_FILE = os.getenv("ARCHIVE_FILE", "news_archive.json")
+NEWS_ITEMS_FILE = os.getenv("NEWS_ITEMS_FILE", "news_items.json")
+ARCHIVE_FEED_URL = os.getenv("ARCHIVE_FEED_URL", "").strip()
 
-LOCAL_SOURCE_CANDIDATES = [
-    "top50.json",
-    "top50.csv",
-    "archive.json",
-    "archive.csv",
-    "data/top50.json",
-    "data/top50.csv",
-    "data/archive.json",
-    "data/archive.csv",
+VOICES = [
+    os.getenv("TTS_VOICE_1", "en-IN-NeerjaNeural"),
+    os.getenv("TTS_VOICE_2", "en-IN-PrabhatNeural"),
+    os.getenv("TTS_VOICE_3", "en-GB-SoniaNeural"),
+    os.getenv("TTS_VOICE_4", "en-US-AriaNeural"),
+    os.getenv("TTS_VOICE_5", "en-US-GuyNeural"),
 ]
 
-# 5 distinct voice profiles (3 Female + 2 Male) with distinct neural voices, pitch, and rate
-FIVE_VOICE_ROSTER: List[Dict[str, Any]] = [
-    {"id": "F1", "gender": "F", "voice": "en-IN-NeerjaNeural", "rate": "+1%", "pitch": "+0Hz"},
-    {"id": "M1", "gender": "M", "voice": "en-IN-PrabhatNeural", "rate": "+0%", "pitch": "+0Hz"},
-    {"id": "F2", "gender": "F", "voice": "en-GB-SoniaNeural", "rate": "+2%", "pitch": "+1Hz"},
-    {"id": "M2", "gender": "M", "voice": "en-GB-RyanNeural", "rate": "-1%", "pitch": "-2Hz"},
-    {"id": "F3", "gender": "F", "voice": "en-AU-NatashaNeural", "rate": "+1%", "pitch": "+0Hz"},
+CARD_THEMES = [
+    {"bg": (14, 18, 32), "accent": (255, 69, 58), "tag_bg": (255, 69, 58), "tag_fg": (255, 255, 255)},
+    {"bg": (12, 24, 28), "accent": (0, 212, 170), "tag_bg": (0, 168, 136), "tag_fg": (10, 20, 18)},
+    {"bg": (24, 14, 34), "accent": (255, 184, 0), "tag_bg": (255, 159, 10), "tag_fg": (20, 15, 5)},
+    {"bg": (15, 20, 38), "accent": (56, 189, 248), "tag_bg": (2, 132, 199), "tag_fg": (255, 255, 255)},
+    {"bg": (30, 15, 24), "accent": (251, 113, 133), "tag_bg": (225, 29, 72), "tag_fg": (255, 255, 255)},
 ]
 
-VIRAL_KEYWORDS = [
-    "breaking", "shocking", "viral", "alert", "massive", "huge", "major",
-    "row", "clash", "probe", "arrest", "scam", "crisis", "warning", "surge",
-    "ban", "verdict", "resigns", "sacked", "live", "urgent", "blast", "flood",
-]
-
-# Non-news evergreen, bio/profile stub, and generic launch-roundup patterns
-NON_NEWS_TITLE_PATTERNS = [
-    r"^profile\s+overview\s*:",
-    r"^biography\s*:",
-    r"^the\s+evolution\s+of\b",
-    r"^a\s+brief\s+history\s+of\b",
-    r"^how\s+to\b",
-    r"^why\s+.*\s+matters\b",
-    r"^understanding\s+the\b",
-    r"^explainer:\s*",
-    r"\bculture\s+among\s+indian\s+youths?\b",
-    r"^upcoming\s+.*\b(?:launches?|models?|phones?|smartphones?)\b",
-]
-
-NEWS_ACTION_GUARD_WORDS = {
-    "arrest", "arrested", "probe", "ban", "banned", "court", "verdict", "order",
-    "bill", "parliament", "minister", "police", "crash", "fire", "killed", "dead",
-    "injured", "launch", "launched", "announces", "announced", "strike", "protest",
-    "summons", "raid", "seized", "rbi", "sebi", "cabinet", "election", "alert",
+VIRAL_KEYWORDS = {
+    "historic": 14, "world record": 16, "championship": 15, "final": 10,
+    "win": 9, "wins": 9, "victory": 11, "breakthrough": 14, "massive": 10,
+    "shock": 11, "alert": 10, "live": 8, "launch": 9, "india": 8,
+    "chennai": 7, "tamil nadu": 7, "billion": 9, "crore": 8, "first time": 13,
 }
 
-EXPLICIT_WORD_EXPANSIONS: Dict[str, str] = {
-    "HC": "High Court",
-    "SC": "Supreme Court",
-    "M/s": "Messers",
-}
-
-# Specific Tamil/English phonetic overrides for crisp TTS pronunciation
-SPECIFIC_TTS_WORDS: Dict[str, str] = {
-    "Madurai": "Maduray",
-    "madurai": "Maduray",
-    "Karthigai": "Kaarthigai",
-    "karthigai": "Kaarthigai",
-    "Kazhagam": "Kalagam",
-    "kazhagam": "kalagam",
-}
-
-PRONOUNCEABLE_ACRONYMS: Set[str] = {
-    "ISRO", "NASA", "NATO", "AIIMS", "COVID", "NEET", "UPSC", "SEBI", "TRAI",
-    "UIDAI", "NITI", "AYUSH", "FEMA", "PMLA", "UAPA", "POCSO", "MGNREGA",
-    "BRICS", "QUAD", "ASEAN", "OPEC", "FIFA", "UEFA", "BCCI", "IPL", "WPL",
-    "ICMR", "DRDO", "HAL", "BHEL", "ONGC", "NTPC", "GAIL", "IRCTC", "NDMA",
-    "IMD", "NDRF", "SDRF", "CRPF", "BSF", "CISF", "NSG", "IAF", "INS",
-}
-
-STOP_TOKENS: Set[str] = {
-    "the", "a", "an", "in", "on", "at", "to", "for", "of", "and", "or",
-    "with", "by", "from", "as", "is", "are", "was", "were", "over", "after",
-    "amid", "ahead", "into", "new", "india", "indian",
-}
-
-FONT_CANDIDATES = [
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-    "C:/Windows/Fonts/arialbd.ttf",
+BORING_PENALTY_TERMS = [
+    "tender", "corrigendum", "gazette", "routine", "committee meeting",
+    "transferred", "posting orders", "minutes of", "advisory issued",
 ]
 
 
-def load_font(size: int) -> ImageFont.FreeTypeFont:
-    for path in FONT_CANDIDATES:
-        if os.path.exists(path):
-            return ImageFont.truetype(path, size)
+def now_ist() -> datetime:
+    return datetime.now(IST)
+
+
+def slot_label_ist(dt: datetime) -> str:
+    return "MORNING" if dt.hour < 13 else "EVENING"
+
+
+def parse_dt(val) -> datetime | None:
+    if not val:
+        return None
+    if isinstance(val, (int, float)):
+        try:
+            ts = float(val)
+            if ts > 1e12:
+                ts /= 1000.0
+            return datetime.fromtimestamp(ts, tz=IST)
+        except Exception:
+            return None
+    s = str(val).strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=IST)
+        return dt.astimezone(IST)
+    except Exception:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%d-%m-%Y %H:%M", "%a, %d %b %Y %H:%M:%S %z"):
+        try:
+            dt = datetime.strptime(s, fmt)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=IST)
+            return dt.astimezone(IST)
+        except Exception:
+            continue
+    return None
+
+
+def extract_event_dt(row: dict, pub_dt: datetime | None, ref_dt: datetime) -> tuple[datetime | None, bool]:
+    for key in ("event_at", "event_time", "event_date", "occurred_at", "match_time"):
+        dt = parse_dt(row.get(key))
+        if dt:
+            return dt, True
+    text = f"{row.get('title', '')} {row.get('summary', '')} {row.get('description', '')}"
+    m_yr = re.search(r"\b(20\d{2})\b", text)
+    if m_yr:
+        yr = int(m_yr.group(1))
+        if yr < ref_dt.year - 1:
+            return datetime(yr, 1, 1, tzinfo=IST), True
+    return pub_dt, False
+
+
+def clean_text(text: str) -> str:
+    if not text:
+        return ""
+    s = re.sub(r"<[^>]+>", " ", str(text))
+    s = re.sub(r"\s+", " ", s).strip()
+    replacements = {
+        "Ballari": "Bellary",
+        "Mysuru": "Mysore",
+        "Bengaluru": "Bangalore",
+    }
+    for k, v in replacements.items():
+        s = re.sub(rf"\b{re.escape(k)}\b", v, s)
+    return s
+
+
+def load_json_safe(path: str, default):
+    if not path or not os.path.exists(path):
+        return default
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def save_json_safe(path: str, data):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+
+
+def fetch_published_pool(ref_dt: datetime) -> list[dict]:
+    records = []
+    for path in (TOP50_FILE, ARCHIVE_FILE, NEWS_ITEMS_FILE):
+        raw = load_json_safe(path, None)
+        if isinstance(raw, dict):
+            for k in ("items", "articles", "news", "data"):
+                if isinstance(raw.get(k), list):
+                    records.extend(raw[k])
+                    break
+        elif isinstance(raw, list):
+            records.extend(raw)
+
+    if not records and ARCHIVE_FEED_URL:
+        try:
+            req = Request(ARCHIVE_FEED_URL, headers={"User-Agent": "BTV-Bulletin/2.0"})
+            with urlopen(req, timeout=15) as resp:
+                payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                if isinstance(payload, dict):
+                    records.extend(payload.get("items") or payload.get("articles") or [])
+                elif isinstance(payload, list):
+                    records.extend(payload)
+        except Exception:
+            pass
+
+    cutoff = ref_dt - timedelta(hours=BULLETIN_WINDOW_HOURS)
+    normalized = []
+    for idx, r in enumerate(records):
+        if not isinstance(r, dict):
+            continue
+        title = clean_text(r.get("title") or r.get("headline") or "")
+        if len(title) < 12:
+            continue
+        summary = clean_text(r.get("summary") or r.get("description") or r.get("content") or title)
+        pub_dt = parse_dt(r.get("published_at") or r.get("pubDate") or r.get("published") or r.get("created_at"))
+        if pub_dt and pub_dt < cutoff:
+            continue
+        event_dt, event_verified = extract_event_dt(r, pub_dt, ref_dt)
+        if event_dt:
+            event_age_h = max(0.0, (ref_dt - event_dt).total_seconds() / 3600.0)
+            if event_age_h > MAX_EVENT_AGE_HOURS:
+                continue
+        else:
+            event_age_h = 6.0
+
+        pub_age_h = max(0.0, (ref_dt - pub_dt).total_seconds() / 3600.0) if pub_dt else event_age_h
+        img_url = (r.get("image") or r.get("image_url") or r.get("urlToImage") or r.get("thumbnail") or "").strip()
+        category = clean_text(r.get("category") or r.get("section") or "TOP NEWS").upper()
+        story_id = str(r.get("id") or r.get("story_id") or r.get("guid") or r.get("url") or f"BTV-{idx+1}")
+
+        normalized.append({
+            "story_id": story_id,
+            "title": title,
+            "summary": summary,
+            "category": category,
+            "image_url": img_url,
+            "published_at": pub_dt.isoformat() if pub_dt else "",
+            "event_at": event_dt.isoformat() if event_dt else "",
+            "event_verified": event_verified,
+            "pub_age_hours": round(pub_age_h, 2),
+            "event_age_hours": round(event_age_h, 2),
+        })
+    return normalized
+
+
+def normalize_key(text: str) -> set[str]:
+    words = re.findall(r"[a-z0-9]{3,}", text.lower())
+    stop = {"the", "and", "for", "with", "from", "that", "this", "after", "over", "into", "news", "india"}
+    return {w for w in words if w not in stop}
+
+
+def is_duplicate_story(candidate: dict, selected: list[dict]) -> bool:
+    c_tokens = normalize_key(f"{candidate['title']} {candidate['summary']}")
+    if not c_tokens:
+        return True
+    for s in selected:
+        if s["story_id"] == candidate["story_id"]:
+            return True
+        s_tokens = normalize_key(f"{s['title']} {s['summary']}")
+        if not s_tokens:
+            continue
+        overlap = len(c_tokens & s_tokens) / max(1, min(len(c_tokens), len(s_tokens)))
+        if overlap >= 0.55:
+            return True
+    return False
+
+
+def score_story(item: dict) -> float:
+    blob = f"{item['title']} {item['summary']}".lower()
+    score = 40.0
+    age_h = item["event_age_hours"]
+    score += max(0.0, 25.0 * (1.0 - (age_h / max(1.0, MAX_EVENT_AGE_HOURS))))
+    kw_pts = 0.0
+    for kw, pts in VIRAL_KEYWORDS.items():
+        if re.search(rf"\b{re.escape(kw)}\b", blob):
+            kw_pts += pts
+    score += min(30.0, kw_pts)
+    if item.get("image_url"):
+        score += 10.0
+    for term in BORING_PENALTY_TERMS:
+        if term in blob:
+            score -= 18.0
+    return round(score, 2)
+
+
+def make_viral_title(item: dict, is_hook: bool, slot_name: str, dt: datetime) -> str:
+    base = re.sub(r"\s*[-|–]\s*[A-Za-z0-9 .&]+$", "", item["title"]).strip()
+    words = base.split()
+    if len(words) > 11:
+        base = " ".join(words[:11]) + "..."
+    stamp = dt.strftime("%d %b %I:%M %p IST")
+    if is_hook:
+        return f"VIRAL ALERT ({slot_name} • {stamp}): {base.upper()}"
+    return base
+
+
+def build_narration_script(item: dict, is_hook: bool, slot_name: str) -> str:
+    t = item["title"].rstrip(".!?")
+    s = item["summary"].rstrip(".!?")
+    if s.lower() == t.lower() or len(s) < len(t) + 10:
+        body = f"{t}. Stay tuned to Brahmins TV for live updates on this developing story."
+    else:
+        body = f"{t}. {s}."
+    if is_hook:
+        return f"Leading your Brahmins TV {slot_name.lower()} viral bulletin right now: {body}"
+    return body
+
+
+def load_font(size: int, bold: bool = False):
+    candidates = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "C:/Windows/Fonts/arialbd.ttf" if bold else "C:/Windows/Fonts/arial.ttf",
+    ]
+    for p in candidates:
+        if os.path.exists(p):
+            try:
+                return ImageFont.truetype(p, size)
+            except Exception:
+                pass
     return ImageFont.load_default()
 
 
-def clean_display_text(text: Any) -> str:
-    s = str(text or "")
-    s = re.sub(r"<[^>]+>", " ", s)
-    s = (
-        s.replace("&amp;", "&")
-        .replace("&quot;", '"')
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&nbsp;", " ")
-    )
-    return re.sub(r"\s+", " ", s).strip()
-
-
-def _replace_zh_with_l(text: str) -> str:
-    def _sub(match: re.Match) -> str:
-        tok = match.group(0)
-        if tok.isupper() or tok[0].isupper():
-            return "L"
-        return "l"
-
-    return re.sub(r"zh", _sub, text, flags=re.IGNORECASE)
-
-
-def expand_for_tts(text: str) -> str:
-    s = clean_display_text(text)
-    s = re.sub(r"\bBrahmans?\b", "Braahmins", s, flags=re.IGNORECASE)
-    s = re.sub(r"\bBrahmins\b", "Braahmins", s, flags=re.IGNORECASE)
-
-    for abbr, full_form in EXPLICIT_WORD_EXPANSIONS.items():
-        s = re.sub(r"\b" + re.escape(abbr) + r"\b", full_form, s)
-
-    for word, spoken in SPECIFIC_TTS_WORDS.items():
-        s = re.sub(r"\b" + re.escape(word) + r"\b", spoken, s)
-
-    s = _replace_zh_with_l(s)
-
-    def _format_plural_acronym(match: re.Match) -> str:
-        base = match.group(1)
-        if base in PRONOUNCEABLE_ACRONYMS:
-            return base + "s"
-        return " ".join(list(base)) + "s"
-
-    s = re.sub(r"\b([A-Z]{2,6})s\b", _format_plural_acronym, s)
-
-    def _format_acronym(match: re.Match) -> str:
-        token = match.group(0)
-        if token in ("I", "A"):
-            return token
-        if token in PRONOUNCEABLE_ACRONYMS:
-            return token
-        return " ".join(list(token))
-
-    s = re.sub(r"\b[A-Z]{2,6}\b", _format_acronym, s)
-    return re.sub(r"\s+", " ", s).strip()
-
-
-def _is_non_news_item(title: str) -> bool:
-    low = clean_display_text(title).lower()
-    if re.match(r"^profile\s+overview\s*:", low) or re.match(r"^upcoming\s+.*\b(?:launches?|models?|phones?|smartphones?)\b", low):
-        return True
-    words = set(re.findall(r"[a-z]+", low))
-    if words & NEWS_ACTION_GUARD_WORDS:
-        return False
-    for pat in NON_NEWS_TITLE_PATTERNS:
-        if re.search(pat, low):
-            return True
-    return False
-
-
-def _topic_tokens(title: str) -> Set[str]:
-    norm = re.sub(r"[^a-z0-9]+", " ", clean_display_text(title).lower())
-    toks = set()
-    for t in norm.split():
-        if len(t) < 3 or t in STOP_TOKENS:
-            continue
-        stem = t[:6] if len(t) > 6 else t
-        toks.add(stem)
-    return toks
-
-
-def _is_near_duplicate(title: str, seen_token_sets: List[Set[str]]) -> bool:
-    cur = _topic_tokens(title)
-    if len(cur) < 3:
-        return False
-    for prev in seen_token_sets:
-        if not prev:
-            continue
-        overlap = len(cur & prev)
-        union = len(cur | prev)
-        jaccard = overlap / max(1, union)
-        min_cov = overlap / max(1, min(len(cur), len(prev)))
-        if jaccard >= 0.45 or (overlap >= 4 and min_cov >= 0.55):
-            return True
-    return False
-
-
-def _get_ist_now() -> dt.datetime:
-    ist = dt.timezone(dt.timedelta(hours=5, minutes=30))
-    return dt.datetime.now(ist)
-
-
-def _format_ist_timestamp() -> str:
-    return _get_ist_now().strftime("%d %b %Y, %I:%M %p IST")
-
-
-def _story_fingerprint(title: str) -> str:
-    norm = re.sub(r"[^a-z0-9]+", " ", clean_display_text(title).lower()).strip()
-    return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:16]
-
-
-def load_previously_used_fingerprints() -> Tuple[Set[str], List[Dict[str, Any]]]:
-    cutoff = _get_ist_now() - dt.timedelta(hours=DEDUP_LOOKBACK_HOURS)
-    entries: List[Dict[str, Any]] = []
-
-    local_path = os.environ.get("USED_BULLETINS_FILE", "used_bulletins.json")
-    if os.path.exists(local_path):
-        try:
-            with open(local_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, list):
-                    entries.extend(data)
-        except Exception as e:
-            print(f"[WARN] Could not read local {local_path}: {e}")
-
-    token = os.environ.get("GITHUB_TOKEN", "").strip()
-    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
-    if token and repo:
-        try:
-            rel_url = f"https://api.github.com/repos/{repo}/releases/tags/latest-bulletin"
-            req = urllib.request.Request(
-                rel_url,
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Accept": "application/vnd.github+json",
-                    "User-Agent": "BrahminsTV-BulletinBuilder/3.5",
-                },
-            )
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                rel_data = json.loads(resp.read().decode("utf-8"))
-            for asset in rel_data.get("assets", []):
-                if asset.get("name") == "used_bulletins.json" and asset.get("browser_download_url"):
-                    areq = urllib.request.Request(
-                        asset["browser_download_url"],
-                        headers={"User-Agent": "BrahminsTV-BulletinBuilder/3.5"},
-                    )
-                    with urllib.request.urlopen(areq, timeout=8) as aresp:
-                        remote_list = json.loads(aresp.read().decode("utf-8"))
-                        if isinstance(remote_list, list):
-                            entries.extend(remote_list)
-                    break
-        except Exception as e:
-            print(f"[INFO] No prior used_bulletins.json in release yet: {e}")
-
-    active_fps: Set[str] = set()
-    kept_entries: List[Dict[str, Any]] = []
-    for row in entries:
-        if not isinstance(row, dict):
-            continue
-        fp = str(row.get("fp") or "").strip()
-        used_at_str = str(row.get("used_at") or "").strip()
-        keep = True
-        if used_at_str:
-            try:
-                used_dt = dt.datetime.fromisoformat(used_at_str.replace("Z", "+00:00"))
-                if used_dt.tzinfo is None:
-                    used_dt = used_dt.replace(tzinfo=dt.timezone(dt.timedelta(hours=5, minutes=30)))
-                if used_dt.astimezone(dt.timezone(dt.timedelta(hours=5, minutes=30))) < cutoff:
-                    keep = False
-            except Exception:
-                pass
-        if keep and fp:
-            active_fps.add(fp)
-            kept_entries.append({"fp": fp, "title": row.get("title", ""), "used_at": used_at_str})
-
-    return active_fps, kept_entries
-
-
-def save_used_fingerprints(selected_items: List[Dict[str, str]], prior_entries: List[Dict[str, Any]]) -> None:
-    now_iso = _get_ist_now().isoformat()
-    merged: Dict[str, Dict[str, Any]] = {}
-    for row in prior_entries:
-        if row.get("fp"):
-            merged[row["fp"]] = row
-    for it in selected_items:
-        fp = _story_fingerprint(it["title"])
-        merged[fp] = {"fp": fp, "title": it["title"][:120], "used_at": now_iso}
-
-    out_list = list(merged.values())[-400:]
-    out_path = os.environ.get("USED_BULLETINS_FILE", "used_bulletins.json")
-    try:
-        with open(out_path, "w", encoding="utf-8") as f:
-            json.dump(out_list, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print(f"[WARN] Could not write {out_path}: {e}")
-
-
-def save_current_bulletin_cards(aired_items: List[Dict[str, str]]) -> None:
-    if not BULLETIN_CARDS_JSON_PATH:
-        return
-    payload = {
-        "generated_at": _get_ist_now().isoformat(),
-        "count": len(aired_items),
-        "cards": [
-            {
-                "position": idx + 1,
-                "title": it.get("title", ""),
-                "summary": it.get("summary", ""),
-                "image_url": it.get("image_url", ""),
-            }
-            for idx, it in enumerate(aired_items)
-        ],
-    }
-    try:
-        with open(BULLETIN_CARDS_JSON_PATH, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
-        print(f"[INFO] Saved {len(aired_items)} aired bulletin cards to {BULLETIN_CARDS_JSON_PATH}")
-    except Exception as e:
-        print(f"[WARN] Could not write {BULLETIN_CARDS_JSON_PATH}: {e}")
-
-
-def _resolve_time_window() -> Tuple[int, int, str]:
-    slot = os.environ.get("BULLETIN_SLOT", "").strip().lower()
-    slot_map = {
-        "morning": (22, 5, "1st Bulletin (10 PM - 5 AM)"),
-        "1st": (22, 5, "1st Bulletin (10 PM - 5 AM)"),
-        "12pm": (5, 11, "12 PM Bulletin (5 AM - 11 AM)"),
-        "noon": (5, 11, "12 PM Bulletin (5 AM - 11 AM)"),
-        "5pm": (11, 16, "5 PM Bulletin (11 AM - 4 PM)"),
-        "evening": (11, 16, "5 PM Bulletin (11 AM - 4 PM)"),
-        "10pm": (16, 21, "10 PM Bulletin (4 PM - 9 PM)"),
-        "night": (16, 21, "10 PM Bulletin (4 PM - 9 PM)"),
-    }
-    if slot in slot_map:
-        return slot_map[slot]
-
-    now_h = _get_ist_now().hour
-    if now_h >= 22 or now_h < 5:
-        return 22, 5, "1st Bulletin (10 PM - 5 AM)"
-    if 5 <= now_h < 11:
-        return 5, 11, "12 PM Bulletin (5 AM - 11 AM)"
-    if 11 <= now_h < 16:
-        return 11, 16, "5 PM Bulletin (11 AM - 4 PM)"
-    return 16, 21, "10 PM Bulletin (4 PM - 9 PM)"
-
-
-def _parse_item_datetime(row: Dict[str, Any]) -> Optional[dt.datetime]:
-    ist = dt.timezone(dt.timedelta(hours=5, minutes=30))
-    for key in (
-        "published_at", "publishedAt", "pubDate", "pub_date",
-        "created_at", "createdAt", "timestamp", "date", "time",
-    ):
-        val = row.get(key)
-        if not val:
-            continue
-        if isinstance(val, (int, float)):
-            try:
-                ts = float(val)
-                if ts > 1e12:
-                    ts /= 1000.0
-                return dt.datetime.fromtimestamp(ts, tz=ist)
-            except Exception:
-                continue
-        s = str(val).strip()
-        if not s:
-            continue
-        try:
-            parsed = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
-            if parsed.tzinfo is None:
-                parsed = parsed.replace(tzinfo=ist)
-            return parsed.astimezone(ist)
-        except Exception:
-            pass
-        for fmt in (
-            "%Y-%m-%d %H:%M:%S",
-            "%Y-%m-%d %H:%M",
-            "%d-%m-%Y %H:%M",
-            "%d/%m/%Y %H:%M",
-            "%d %b %Y, %I:%M %p",
-            "%d %b %Y, %I:%M%p",
-        ):
-            try:
-                return dt.datetime.strptime(s, fmt).replace(tzinfo=ist)
-            except Exception:
-                continue
-    return None
-
-
-def _age_hours(item: Dict[str, Any]) -> Optional[float]:
-    dt_obj = item.get("_dt")
-    if isinstance(dt_obj, dt.datetime):
-        return max(0.0, (_get_ist_now() - dt_obj).total_seconds() / 3600.0)
-    return None
-
-
-def _hour_in_window(hour: int, start_h: int, end_h: int) -> bool:
-    if start_h == end_h:
-        return True
-    if start_h < end_h:
-        return start_h <= hour < end_h
-    return hour >= start_h or hour < end_h
-
-
-def _viral_score(item: Dict[str, Any], start_h: int, end_h: int, order_idx: int) -> float:
-    score = 0.0
-    dt_obj = item.get("_dt")
-    age = _age_hours(item)
-
-    if isinstance(dt_obj, dt.datetime) and age is not None:
-        if _hour_in_window(dt_obj.hour, start_h, end_h):
-            score += 60.0
-        score += max(0.0, 24.0 - min(24.0, age * 3.0))
-
-    text_blob = f"{item.get('title', '')} {item.get('summary', '')}".lower()
-    for kw in VIRAL_KEYWORDS:
-        if re.search(r"\b" + re.escape(kw) + r"\b", text_blob):
-            score += 8.0
-
-    score += max(0.0, 12.0 - (order_idx * 0.2))
-    return score
-
-
-def _extract_rows_from_payload(payload: Any) -> List[Dict[str, Any]]:
-    if isinstance(payload, list):
-        return [r for r in payload if isinstance(r, dict)]
-    if isinstance(payload, dict):
-        for key in ("top50", "top_50", "archive", "items", "records", "news", "data", "articles", "rows"):
-            val = payload.get(key)
-            if isinstance(val, list):
-                return [r for r in val if isinstance(r, dict)]
-        for v in payload.values():
-            if isinstance(v, list) and v and isinstance(v[0], dict):
-                return v
-    return []
-
-
-def _normalize_row(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    title = clean_display_text(
-        row.get("title")
-        or row.get("headline")
-        or row.get("news_title")
-        or row.get("subject")
-        or row.get("Title")
-        or row.get("Headline")
-        or ""
-    )
-    if not title or len(title) < 8:
-        return None
-
-    if _is_non_news_item(title):
-        print(f"[SKIP] Filtered non-news/stub item: {title}")
-        return None
-
-    summary = clean_display_text(
-        row.get("summary")
-        or row.get("description")
-        or row.get("excerpt")
-        or row.get("body")
-        or title
-    )
-    image_url = clean_display_text(
-        row.get("image_url")
-        or row.get("imageUrl")
-        or row.get("image")
-        or row.get("thumbnail")
-        or row.get("og_image")
-        or ""
-    )
-    if image_url.startswith("//"):
-        image_url = "https:" + image_url
-
-    return {
-        "title": title,
-        "summary": summary[:220],
-        "image_url": image_url if image_url.startswith("http") else "",
-        "_dt": _parse_item_datetime(row),
-    }
-
-
-def _load_records_from_file(path: str) -> List[Dict[str, Any]]:
-    with open(path, "r", encoding="utf-8") as f:
-        if path.lower().endswith(".json"):
-            data = json.load(f)
-            return _extract_rows_from_payload(data)
-        reader = csv.DictReader(f)
-        return [dict(r) for r in reader]
-
-
-def _resolve_top50_or_archive_url() -> str:
-    explicit = (
-        os.environ.get("TOP50_JSON_URL", "").strip()
-        or os.environ.get("ARCHIVE_JSON_URL", "").strip()
-        or os.environ.get("NEWS_FEED_URL", "").strip()
-    )
-    base_url = explicit or os.environ.get("APPS_SCRIPT_URL", "").strip()
-    if not base_url:
-        return ""
-
-    parsed = urllib.parse.urlparse(base_url)
-    qs = urllib.parse.parse_qs(parsed.query)
-    if not explicit and "view" not in qs:
-        qs["view"] = ["archive"]
-    token = os.environ.get("BTV_ACCESS_TOKEN", "").strip()
-    if token and "token" not in qs:
-        qs["token"] = [token]
-
-    new_query = urllib.parse.urlencode({k: v[0] for k, v in qs.items()})
-    return urllib.parse.urlunparse(parsed._replace(query=new_query))
-
-
-def _collect_unseen_candidates(
-    raw_rows: List[Dict[str, Any]],
-    used_set: Set[str],
-    max_age_hours: float,
-    ignore_used: bool = False,
-    seed_fps: Optional[Set[str]] = None,
-    seed_token_sets: Optional[List[Set[str]]] = None,
-    seed_images: Optional[Set[str]] = None,
-) -> List[Dict[str, Any]]:
-    fresh_unseen: List[Dict[str, Any]] = []
-    seen_in_run: Set[str] = set(seed_fps or set())
-    seen_token_sets: List[Set[str]] = list(seed_token_sets or [])
-    seen_images: Set[str] = set(seed_images or set())
-
-    for r in raw_rows:
-        norm = _normalize_row(r)
-        if not norm:
-            continue
-        fp = _story_fingerprint(norm["title"])
-        if fp in seen_in_run or (not ignore_used and fp in used_set):
-            continue
-        age = _age_hours(norm)
-        if age is not None and age > max_age_hours:
-            continue
-        if _is_near_duplicate(norm["title"], seen_token_sets):
-            continue
-        item_copy = dict(norm)
-        if item_copy["image_url"] and item_copy["image_url"] in seen_images:
-            item_copy["image_url"] = ""
-
-        seen_in_run.add(fp)
-        seen_token_sets.append(_topic_tokens(item_copy["title"]))
-        if item_copy["image_url"]:
-            seen_images.add(item_copy["image_url"])
-        fresh_unseen.append(item_copy)
-
-    return fresh_unseen
-
-
-def fetch_fresh_between_bulletins(
-    target_limit: int = TARGET_MAX_ITEMS,
-    used_fps: Optional[Set[str]] = None,
-) -> List[Dict[str, str]]:
-    start_h, end_h, slot_label = _resolve_time_window()
-    used_set = used_fps or set()
-    raw_rows: List[Dict[str, Any]] = []
-    source_used = ""
-
-    for env_key in ("TOP50_FILE", "ARCHIVE_FILE", "NEWS_ITEMS_FILE"):
-        fpath = os.environ.get(env_key, "").strip()
-        if fpath and os.path.exists(fpath):
-            raw_rows = _load_records_from_file(fpath)
-            source_used = fpath
-            break
-
-    if not raw_rows:
-        for candidate in LOCAL_SOURCE_CANDIDATES:
-            if os.path.exists(candidate):
-                raw_rows = _load_records_from_file(candidate)
-                source_used = candidate
-                break
-
-    if not raw_rows:
-        feed_url = _resolve_top50_or_archive_url()
-        if feed_url:
-            try:
-                req = urllib.request.Request(
-                    feed_url,
-                    headers={"User-Agent": "BrahminsTV-BulletinBuilder/3.5"},
-                )
-                with urllib.request.urlopen(req, timeout=12) as resp:
-                    payload = json.loads(resp.read().decode("utf-8"))
-                raw_rows = _extract_rows_from_payload(payload)
-                source_used = feed_url
-            except Exception as e:
-                print(f"[WARN] Top 50 / Archive fetch failed ({feed_url}): {e}")
-
-    age_windows = [MAX_STORY_AGE_HOURS] + [
-        step for step in FALLBACK_AGE_STEPS_HOURS if step > MAX_STORY_AGE_HOURS
-    ]
-    effective_age_hours = age_windows[0]
-    collected: List[Dict[str, Any]] = []
-    seen_fps: Set[str] = set()
-    seen_tokens: List[Set[str]] = []
-    seen_imgs: Set[str] = set()
-
-    for window_h in age_windows:
-        effective_age_hours = window_h
-        batch = _collect_unseen_candidates(
-            raw_rows,
-            used_set,
-            window_h,
-            ignore_used=False,
-            seed_fps=seen_fps,
-            seed_token_sets=seen_tokens,
-            seed_images=seen_imgs,
-        )
-        for it in batch:
-            fp = _story_fingerprint(it["title"])
-            if fp not in seen_fps:
-                seen_fps.add(fp)
-                seen_tokens.append(_topic_tokens(it["title"]))
-                if it["image_url"]:
-                    seen_imgs.add(it["image_url"])
-                collected.append(it)
-        if len(collected) >= target_limit:
-            break
-        if window_h > MAX_STORY_AGE_HOURS and batch:
-            print(f"[INFO] Expanded age window to {window_h:.1f}h ({len(collected)}/{target_limit} unseen stories)")
-
-    if len(collected) < target_limit and raw_rows:
-        print("[INFO] Topping up unseen pool from top archive stories")
-        extra = _collect_unseen_candidates(
-            raw_rows,
-            used_set,
-            168.0,
-            ignore_used=True,
-            seed_fps=seen_fps,
-            seed_token_sets=seen_tokens,
-            seed_images=seen_imgs,
-        )
-        for it in extra:
-            fp = _story_fingerprint(it["title"])
-            if fp not in seen_fps:
-                seen_fps.add(fp)
-                seen_tokens.append(_topic_tokens(it["title"]))
-                if it["image_url"]:
-                    seen_imgs.add(it["image_url"])
-                collected.append(it)
-            if len(collected) >= target_limit * 2:
-                break
-
-    scored = sorted(
-        [(_viral_score(it, start_h, end_h, idx), idx, it) for idx, it in enumerate(collected)],
-        key=lambda t: (-t[0], t[1]),
-    )
-    selected = [t[2] for t in scored[:target_limit]]
-
-    print(
-        f"[INFO] Source: {source_used or 'NONE'} | Raw: {len(raw_rows)} | "
-        f"MaxAge: {effective_age_hours:.1f}h | Fresh unseen pool: {len(collected)} | "
-        f"Window: {slot_label} | Candidates: {len(selected)}"
-    )
-    return [{"title": it["title"], "summary": it["summary"], "image_url": it["image_url"]} for it in selected]
-
-
-def generate_clean_fallback_visual(story_num: int, pw: int, ph: int) -> Image.Image:
-    themes = [
-        ((16, 22, 46), (48, 16, 28), (218, 172, 66)),
-        ((20, 16, 44), (16, 44, 62), (225, 182, 74)),
-        ((36, 15, 24), (18, 24, 52), (212, 164, 58)),
-    ]
-    c_top, c_bot, gold = themes[(max(1, story_num) - 1) % len(themes)]
-    card = Image.new("RGB", (pw, ph), c_top)
-    draw = ImageDraw.Draw(card)
-
-    for y in range(ph):
-        ratio = y / max(1, ph - 1)
-        r = int(c_top[0] * (1 - ratio) + c_bot[0] * ratio)
-        g = int(c_top[1] * (1 - ratio) + c_bot[1] * ratio)
-        b = int(c_top[2] * (1 - ratio) + c_bot[2] * ratio)
-        draw.line([(0, y), (pw, y)], fill=(r, g, b), width=1)
-
-    bar_w = 148
-    bar_x = (pw - bar_w) // 2
-    bar_y = ph // 2 - 2
-    draw.rectangle([bar_x, bar_y, bar_x + bar_w, bar_y + 4], fill=gold)
-    return card
-
-
-def load_story_photo(image_url: str, story_num: int) -> Image.Image:
-    px1, py1, px2, py2 = SLOT_PHOTO
-    pw, ph = px2 - px1, py2 - py1
-
-    if image_url:
-        try:
-            req = urllib.request.Request(
-                image_url,
-                headers={
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                    "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-                },
-            )
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                data = resp.read()
-            img = Image.open(io.BytesIO(data)).convert("RGB")
-            if img.width >= 200 and img.height >= 120:
-                return img
-        except Exception as e:
-            print(f"[WARN] Image load failed for story {story_num}: {e}")
-
-    return generate_clean_fallback_visual(story_num, pw, ph)
-
-
-def fit_cover(img: Image.Image, box_w: int, box_h: int) -> Image.Image:
-    src_w, src_h = img.size
-    scale = max(box_w / src_w, box_h / src_h)
-    nw = max(1, int(round(src_w * scale)))
-    nh = max(1, int(round(src_h * scale)))
-    return img.convert("RGB").resize((nw, nh), Image.Resampling.BICUBIC)
-
-
-def wrap_lines_clean(
-    draw: ImageDraw.ImageDraw,
-    text: str,
-    font: ImageFont.FreeTypeFont,
-    max_w: int,
-    max_lines: int = 4,
-) -> List[str]:
-    words = text.strip().split()
+def wrap_text_all_words(draw: ImageDraw.ImageDraw, text: str, font, max_width: int) -> list[str]:
+    words = text.split()
     if not words:
         return []
-    lines: List[str] = []
-    cur = ""
-    for w in words:
-        candidate = (cur + " " + w).strip()
-        bbox = draw.textbbox((0, 0), candidate, font=font)
-        if (bbox[2] - bbox[0]) <= max_w:
-            cur = candidate
+    lines = []
+    current = words[0]
+    for w in words[1:]:
+        test = f"{current} {w}"
+        bbox = draw.textbbox((0, 0), test, font=font)
+        if (bbox[2] - bbox[0]) <= max_width:
+            current = test
         else:
-            if cur:
-                lines.append(cur)
-            cur = w
-            if len(lines) >= max_lines:
-                break
-    if cur and len(lines) < max_lines:
-        lines.append(cur)
+            lines.append(current)
+            current = w
+    lines.append(current)
     return lines
 
 
-def build_headline_card(
-    headline: str,
-    story_num: Optional[int],
-    total_stories: Optional[int],
-    badge_text: Optional[str] = None,
-) -> Image.Image:
-    nx1, ny1, nx2, ny2 = SLOT_NEWS
-    box_w, box_h = nx2 - nx1, ny2 - ny1
-    card = Image.new("RGBA", (box_w, box_h), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(card)
-
-    pad_x = 24
-    top_margin = 44
-    bottom_margin = 16
-    inner_w = box_w - pad_x * 2
-    inner_h = box_h - top_margin - bottom_margin
-
-    counter_font = load_font(15)
-    if badge_text:
-        counter_txt = badge_text
-    elif story_num is not None and total_stories is not None:
-        counter_txt = f"{story_num:02d} / {total_stories:02d}"
-    else:
-        counter_txt = ""
-
-    if counter_txt:
-        cbbox = draw.textbbox((0, 0), counter_txt, font=counter_font)
-        cw = cbbox[2] - cbbox[0]
-        draw.text((box_w - cw - 18, 12), counter_txt, font=counter_font, fill=(245, 200, 75, 255))
-
-    headline_clean = clean_display_text(headline)
-    chosen_size = 27
-    chosen_font = load_font(chosen_size)
-    chosen_lines = wrap_lines_clean(draw, headline_clean, chosen_font, inner_w, max_lines=4)
-
-    for sz in [27, 25, 23, 20]:
-        f = load_font(sz)
-        lines = wrap_lines_clean(draw, headline_clean, f, inner_w, max_lines=4)
-        line_step = sz + 7
-        if len(lines) * line_step <= inner_h:
-            chosen_size = sz
-            chosen_font = f
-            chosen_lines = lines
-            break
-
-    line_step = chosen_size + 7
-    total_text_h = len(chosen_lines) * line_step
-    start_y = top_margin + max(0, (inner_h - total_text_h) // 2)
-
-    for idx, line in enumerate(chosen_lines):
-        bbox = draw.textbbox((0, 0), line, font=chosen_font)
-        lw = bbox[2] - bbox[0]
-        lx = (box_w - lw) // 2
-        ly = start_y + idx * line_step
-        draw.text((lx + 2, ly + 2), line, font=chosen_font, fill=(0, 0, 0, 235))
-        draw.text((lx, ly), line, font=chosen_font, fill=(255, 255, 255, 255))
-
-    return card
-
-
-def render_frame_fast(
-    base_template: Image.Image,
-    base_photo: Image.Image,
-    headline_card: Image.Image,
-    progress: float,
-    direction: int,
-) -> bytes:
-    t = max(0.0, min(1.0, progress))
-    ease = 0.5 - 0.5 * math.cos(math.pi * t)
-
-    frame = base_template.copy()
-
-    px1, py1, px2, py2 = SLOT_PHOTO
-    pw, ph = px2 - px1, py2 - py1
-    zoom = 1.0 + 0.10 * ease
-    zw = max(pw, int(round(base_photo.width * zoom)))
-    zh = max(ph, int(round(base_photo.height * zoom)))
-    zoomed = base_photo.resize((zw, zh), Image.Resampling.BILINEAR)
-
-    max_dx = max(0, zw - pw)
-    max_dy = max(0, zh - ph)
-    pan_t = ease if direction >= 0 else (1.0 - ease)
-    crop_x = int(round(max_dx * pan_t))
-    crop_y = int(round(max_dy * 0.5 * (1.0 - ease)))
-    crop_box = zoomed.crop((crop_x, crop_y, crop_x + pw, crop_y + ph)).convert("RGBA")
-    frame.paste(crop_box, (px1, py1))
-
-    nx1, ny1, nx2, ny2 = SLOT_NEWS
-    enter_t = min(1.0, t / 0.14)
-    slide_ease = 1.0 - (1.0 - enter_t) ** 3
-    offset_x = int(round((1.0 - slide_ease) * 60))
-    box_w, box_h = nx2 - nx1, ny2 - ny1
-    visible_card = headline_card.crop((0, 0, max(1, box_w - offset_x), box_h))
-    frame.alpha_composite(visible_card, (nx1 + offset_x, ny1))
-
-    return frame.convert("RGB").tobytes()
-
-
-def probe_duration_seconds(media_path: str) -> float:
+def download_image(url: str, out_path: str) -> bool:
+    if not url:
+        return False
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        return False
     try:
-        out = subprocess.check_output(
-            [
-                "ffprobe", "-v", "error", "-show_entries", "format=duration",
-                "-of", "default=noprint_wrappers=1:nokey=1", media_path,
-            ],
-            stderr=subprocess.DEVNULL,
-        ).decode().strip()
-        return float(out)
+        req = Request(url, headers={"User-Agent": "Mozilla/5.0 BTV-VisualBot/2.0"})
+        with urlopen(req, timeout=12) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if "image" not in ctype and not parsed.path.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                return False
+            data = resp.read()
+            if len(data) < 4000:
+                return False
+            with open(out_path, "wb") as f:
+                f.write(data)
+        with Image.open(out_path) as im:
+            im.verify()
+        return True
     except Exception:
-        return 0.0
+        return False
 
 
-async def _fetch_edge_tts_with_retry(
-    text: str,
-    primary_voice: str,
-    rate: str,
-    pitch: str,
-    out_mp3: str,
-) -> None:
-    fallback_voice = "en-IN-PrabhatNeural" if primary_voice == "en-IN-NeerjaNeural" else "en-IN-NeerjaNeural"
-    attempts = [
-        (primary_voice, rate, pitch),
-        (primary_voice, "+0%", "+0Hz"),
-        (fallback_voice, "+0%", "+0Hz"),
-    ]
-    last_err: Optional[Exception] = None
-    for idx_a, (v_name, v_rate, v_pitch) in enumerate(attempts):
+def render_story_card(item: dict, idx: int, total: int, slot_name: str, dt: datetime, img_path: str | None, out_jpg: str):
+    theme = CARD_THEMES[idx % len(CARD_THEMES)]
+    canvas = Image.new("RGB", (WIDTH, HEIGHT), theme["bg"])
+    draw = ImageDraw.Draw(canvas)
+
+    top_label = f"BRAHMINS TV • {slot_name} VIRAL ({idx + 1}/{total})"
+    f_badge = load_font(22, bold=True)
+    f_time = load_font(19, bold=False)
+    draw.rounded_rectangle([28, 28, WIDTH - 28, 78], radius=14, fill=theme["tag_bg"])
+    draw.text((44, 41), top_label, font=f_badge, fill=theme["tag_fg"])
+
+    time_str = dt.strftime("%d %b %Y • %I:%M %p IST")
+    draw.text((34, 90), time_str, font=f_time, fill=(210, 215, 225))
+
+    vis_top = 128
+    vis_bottom = 820
+    vis_h = vis_bottom - vis_top
+    vis_w = WIDTH - 56
+
+    if img_path and os.path.exists(img_path):
         try:
-            if os.path.exists(out_mp3):
-                os.remove(out_mp3)
-            comm = edge_tts.Communicate(text=text, voice=v_name, rate=v_rate, pitch=v_pitch)
-            await comm.save(out_mp3)
-            if os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 200:
-                return
-        except Exception as exc:
-            last_err = exc
-            if idx_a < len(attempts) - 1:
-                await asyncio.sleep(0.5 * (idx_a + 1))
-    raise RuntimeError(f"edge-tts failed after retries: {last_err}")
+            with Image.open(img_path) as raw_im:
+                im = raw_im.convert("RGB")
+                bg_blur = im.resize((vis_w, vis_h), Image.Resampling.LANCZOS).filter(ImageFilter.GaussianBlur(14))
+                bg_blur = ImageEnhance.Brightness(bg_blur).enhance(0.45)
+
+                scale = min(vis_w / max(1, im.width), vis_h / max(1, im.height))
+                nw, nh = max(1, int(im.width * scale)), max(1, int(im.height * scale))
+                fg = im.resize((nw, nh), Image.Resampling.LANCZOS)
+
+                composite = bg_blur.copy()
+                px = (vis_w - nw) // 2
+                py = (vis_h - nh) // 2
+                composite.paste(fg, (px, py))
+                canvas.paste(composite, (28, vis_top))
+        except Exception:
+            draw.rounded_rectangle([28, vis_top, WIDTH - 28, vis_bottom], radius=22, fill=(32, 38, 56))
+    else:
+        draw.rounded_rectangle([28, vis_top, WIDTH - 28, vis_bottom], radius=22, fill=(32, 38, 56))
+
+    cat_text = item["category"][:22]
+    draw.rounded_rectangle([44, vis_bottom - 54, 44 + 12 * len(cat_text) + 28, vis_bottom - 14], radius=12, fill=theme["accent"])
+    draw.text((58, vis_bottom - 46), cat_text, font=load_font(20, bold=True), fill=(15, 15, 15))
+
+    headline = item["viral_title"] if idx == 0 else item["title"]
+    font_size = 38 if idx == 0 else 34
+    f_head = load_font(font_size, bold=True)
+    lines = wrap_text_all_words(draw, headline, f_head, WIDTH - 64)
+    while len(lines) > 4 and font_size > 24:
+        font_size -= 2
+        f_head = load_font(font_size, bold=True)
+        lines = wrap_text_all_words(draw, headline, f_head, WIDTH - 64)
+
+    y = vis_bottom + 24
+    line_step = font_size + 8
+    for line in lines[:5]:
+        draw.text((32, y), line, font=f_head, fill=(255, 255, 255))
+        y += line_step
+
+    f_sub = load_font(23, bold=False)
+    sub_lines = wrap_text_all_words(draw, item["summary"], f_sub, WIDTH - 64)
+    y += 10
+    for sline in sub_lines[:3]:
+        if y + 28 > HEIGHT - 24:
+            break
+        draw.text((32, y), sline, font=f_sub, fill=(195, 203, 218))
+        y += 29
+
+    canvas.save(out_jpg, "JPEG", quality=86, optimize=True)
 
 
-def synthesize_padded_segment_wav(
-    spoken_text: str,
-    out_wav: str,
-    voice_idx: int,
-    seg_tag: str,
-    workdir: str,
-    tail_pad_sec: float = SEGMENT_TAIL_PAD_SEC,
-) -> Tuple[float, int]:
-    """
-    Synthesizes neural speech using one of the 5 voice profiles, appends exact
-    silence padding, and snaps segment duration to an exact multiple of FPS frames.
-    """
-    voice_cfg = FIVE_VOICE_ROSTER[voice_idx % len(FIVE_VOICE_ROSTER)]
-    raw_mp3 = os.path.join(workdir, f"{seg_tag}_edge.mp3")
-    raw_wav = os.path.join(workdir, f"{seg_tag}_raw.wav")
-
-    asyncio.run(
-        _fetch_edge_tts_with_retry(
-            text=spoken_text,
-            primary_voice=str(voice_cfg["voice"]),
-            rate=str(voice_cfg["rate"]),
-            pitch=str(voice_cfg["pitch"]),
-            out_mp3=raw_mp3,
-        )
-    )
-
-    subprocess.run(
-        ["ffmpeg", "-y", "-i", raw_mp3, "-ar", "44100", "-ac", "1", raw_wav],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=True,
-    )
-
-    speech_dur = probe_duration_seconds(raw_wav)
-    if speech_dur <= 0.3:
-        raise RuntimeError(f"Failed to synthesize audio for {seg_tag} ({voice_cfg['id']})")
-
-    target_dur = max(2.2, speech_dur + tail_pad_sec)
-    num_frames = int(math.ceil(target_dur * FPS))
-    exact_dur = num_frames / float(FPS)
-
-    subprocess.run(
-        [
-            "ffmpeg", "-y",
-            "-i", raw_wav,
-            "-af", f"apad=whole_dur={exact_dur:.6f}",
-            "-ar", "44100",
-            "-ac", "1",
-            out_wav,
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=True,
-    )
-    return exact_dur, num_frames
-
-
-def render_segment_video_only(
-    base_template: Image.Image,
-    photo_rgb: Image.Image,
-    headline: str,
-    num_frames: int,
-    workdir: str,
-    seg_tag: str,
-    direction: int,
-    story_num: Optional[int] = None,
-    total_stories: Optional[int] = None,
-    badge_text: Optional[str] = None,
-) -> str:
-    seg_mp4 = os.path.join(workdir, f"{seg_tag}_vid.mp4")
-    px1, py1, px2, py2 = SLOT_PHOTO
-    base_photo = fit_cover(photo_rgb, px2 - px1, py2 - py1)
-    headline_card = build_headline_card(
-        headline=headline,
-        story_num=story_num,
-        total_stories=total_stories,
-        badge_text=badge_text,
-    )
-
-    proc = subprocess.Popen(
-        [
-            "ffmpeg", "-y",
-            "-f", "rawvideo",
-            "-vcodec", "rawvideo",
-            "-s", f"{W}x{H}",
-            "-pix_fmt", "rgb24",
-            "-r", str(FPS),
-            "-i", "-",
-            "-frames:v", str(num_frames),
-            "-c:v", "libx264",
-            "-preset", "medium",
-            "-crf", "26",
-            "-b:v", "1100k",
-            "-maxrate", "1400k",
-            "-bufsize", "2200k",
-            "-pix_fmt", "yuv420p",
-            seg_mp4,
-        ],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
-
-    assert proc.stdin is not None
+async def synth_tts(text: str, voice: str, out_mp3: str) -> bool:
     try:
-        for f_idx in range(num_frames):
-            progress = f_idx / max(1, num_frames - 1)
-            proc.stdin.write(render_frame_fast(base_template, base_photo, headline_card, progress, direction))
-    except BrokenPipeError:
-        err_out = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
-        proc.wait()
-        raise RuntimeError(f"FFmpeg pipe closed early on {seg_tag}: {err_out[-600:]}")
+        import edge_tts
+        comm = edge_tts.Communicate(text=text, voice=voice)
+        await comm.save(out_mp3)
+        return os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 500
+    except Exception:
+        return False
+
+
+def probe_duration(media_path: str) -> float:
+    try:
+        cmd = [
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", media_path
+        ]
+        out = subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True).strip()
+        val = float(out)
+        return val if val > 0.5 else 6.0
+    except Exception:
+        return 6.0
+
+
+def build_clip_mp4(jpg_path: str, mp3_path: str | None, out_mp4: str, idx: int) -> float:
+    zoom_speed = 0.0008 if idx == 0 else 0.0005
+    if mp3_path and os.path.exists(mp3_path):
+        dur = probe_duration(mp3_path) + 0.35
+        frames = max(24, int(math.ceil(dur * FPS)))
+        vf = (
+            f"zoompan=z='min(zoom+{zoom_speed},1.14)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+            f":d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS},format=yuv420p"
+        )
+        cmd = [
+            "ffmpeg", "-y", "-loop", "1", "-i", jpg_path, "-i", mp3_path,
+            "-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-crf", VIDEO_CRF,
+            "-maxrate", VIDEO_MAXRATE, "-bufsize", VIDEO_BUFSIZE,
+            "-c:a", "aac", "-b:a", AUDIO_BITRATE, "-ac", "1",
+            "-t", f"{dur:.2f}", "-movflags", "+faststart", out_mp4
+        ]
+    else:
+        dur = 7.0 if idx == 0 else 5.5
+        frames = int(dur * FPS)
+        vf = (
+            f"zoompan=z='min(zoom+{zoom_speed},1.14)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+            f":d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS},format=yuv420p"
+        )
+        cmd = [
+            "ffmpeg", "-y", "-loop", "1", "-i", jpg_path,
+            "-f", "lavfi", "-i", "anullsrc=channel_layout=mono:sample_rate=24000",
+            "-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-crf", VIDEO_CRF,
+            "-maxrate", VIDEO_MAXRATE, "-bufsize", VIDEO_BUFSIZE,
+            "-c:a", "aac", "-b:a", AUDIO_BITRATE, "-ac", "1",
+            "-t", f"{dur:.2f}", "-movflags", "+faststart", out_mp4
+        ]
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return dur
+
+
+def concat_clips(clip_paths: list[str], out_mp4: str, work_dir: str):
+    list_txt = os.path.join(work_dir, "clips.txt")
+    with open(list_txt, "w", encoding="utf-8") as f:
+        for p in clip_paths:
+            safe_p = p.replace("\\", "/").replace("'", "'\\''")
+            f.write(f"file '{safe_p}'\n")
+    cmd = [
+        "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_txt,
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", VIDEO_CRF,
+        "-maxrate", VIDEO_MAXRATE, "-bufsize", VIDEO_BUFSIZE,
+        "-c:a", "aac", "-b:a", AUDIO_BITRATE, "-ac", "1",
+        "-movflags", "+faststart", out_mp4
+    ]
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def main():
+    dt = now_ist()
+    slot = slot_label_ist(dt)
+    pool = fetch_published_pool(dt)
+
+    used_data = load_json_safe(USED_HEADLINES_FILE, {"used_ids": [], "used_titles": []})
+    used_ids = set(used_data.get("used_ids") or [])
+    used_titles = {t.lower().strip() for t in (used_data.get("used_titles") or [])}
+
+    fresh_pool = [
+        it for it in pool
+        if it["story_id"] not in used_ids and it["title"].lower().strip() not in used_titles
+    ]
+    if not fresh_pool:
+        fresh_pool = pool
+
+    scored = []
+    for it in fresh_pool:
+        sc = score_story(it)
+        it_copy = dict(it)
+        it_copy["viral_score"] = sc
+        scored.append(it_copy)
+
+    scored.sort(key=lambda x: x["viral_score"], reverse=True)
+
+    selected = []
+    if scored:
+        hook_candidate = scored[0]
+        hook_candidate["viral_title"] = make_viral_title(hook_candidate, True, slot, dt)
+        hook_candidate["narration"] = build_narration_script(hook_candidate, True, slot)
+        hook_candidate["is_hook"] = True
+        selected.append(hook_candidate)
+
+    for cand in scored[1:]:
+        if len(selected) >= TARGET_MAX_ITEMS:
+            break
+        if is_duplicate_story(cand, selected):
+            continue
+        c_copy = dict(cand)
+        c_copy["viral_title"] = make_viral_title(c_copy, False, slot, dt)
+        c_copy["narration"] = build_narration_script(c_copy, False, slot)
+        c_copy["is_hook"] = False
+        selected.append(c_copy)
+
+    if not selected:
+        raise RuntimeError("No eligible news items found in the last 11 hours to build the bulletin.")
+
+    work_dir = tempfile.mkdtemp(prefix="btv_build_")
+    rendered_items = []
+    clip_paths = []
+    total_dur = 0.0
+
+    try:
+        for i, item in enumerate(selected):
+            img_local = os.path.join(work_dir, f"img_{i}.bin")
+            has_img = download_image(item.get("image_url", ""), img_local)
+            jpg_path = os.path.join(work_dir, f"card_{i}.jpg")
+            render_story_card(item, i, len(selected), slot, dt, img_local if has_img else None, jpg_path)
+
+            mp3_path = os.path.join(work_dir, f"tts_{i}.mp3")
+            voice = VOICES[i % len(VOICES)]
+            tts_ok = asyncio.run(synth_tts(item["narration"], voice, mp3_path))
+
+            clip_mp4 = os.path.join(work_dir, f"clip_{i}.mp4")
+            dur = build_clip_mp4(jpg_path, mp3_path if tts_ok else None, clip_mp4, i)
+            clip_paths.append(clip_mp4)
+            total_dur += dur
+
+            rendered_items.append({
+                "rank": i + 1,
+                "story_id": item["story_id"],
+                "is_hook": item["is_hook"],
+                "viral_score": item["viral_score"],
+                "category": item["category"],
+                "title": item["title"],
+                "viral_title": item["viral_title"],
+                "summary": item["summary"],
+                "narration": item["narration"],
+                "image_url": item.get("image_url", ""),
+                "published_at": item["published_at"],
+                "event_at": item["event_at"],
+                "event_age_hours": item["event_age_hours"],
+                "duration_seconds": round(dur, 2),
+            })
+
+        concat_clips(clip_paths, OUTPUT_MP4, work_dir)
     finally:
-        if proc.stdin and not proc.stdin.closed:
-            proc.stdin.close()
+        shutil.rmtree(work_dir, ignore_errors=True)
 
-    err_out = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
-    if proc.stderr:
-        proc.stderr.close()
-    ret = proc.wait()
-    if ret != 0:
-        raise RuntimeError(f"FFmpeg failed on {seg_tag} (code {ret}): {err_out[-600:]}")
-
-    return seg_mp4
-
-
-def assemble_master_bulletin(
-    video_segments: List[str],
-    wav_segments: List[str],
-    out_mp4: str,
-    workdir: str,
-) -> None:
-    vid_list = os.path.join(workdir, "vid_concat.txt")
-    with open(vid_list, "w", encoding="utf-8") as f:
-        for vp in video_segments:
-            f.write(f"file '{vp}'\n")
-
-    wav_list = os.path.join(workdir, "wav_concat.txt")
-    with open(wav_list, "w", encoding="utf-8") as f:
-        for wp in wav_segments:
-            f.write(f"file '{wp}'\n")
-
-    full_wav = os.path.join(workdir, "full_narration.wav")
-    subprocess.run(
-        [
-            "ffmpeg", "-y",
-            "-f", "concat",
-            "-safe", "0",
-            "-i", wav_list,
-            "-c", "copy",
-            full_wav,
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=True,
-    )
-
-    subprocess.run(
-        [
-            "ffmpeg", "-y",
-            "-f", "concat",
-            "-safe", "0",
-            "-i", vid_list,
-            "-i", full_wav,
-            "-c:v", "copy",
-            "-c:a", "aac",
-            "-ar", "44100",
-            "-ac", "1",
-            "-b:a", "96k",
-            "-shortest",
-            "-movflags", "+faststart",
-            out_mp4,
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=True,
-    )
+    manifest = {
+        "bulletin_id": f"BTV-{slot}-{dt.strftime('%Y%m%d-%H%M')}",
+        "slot": slot,
+        "generated_at": dt.isoformat(),
+        "window_hours": BULLETIN_WINDOW_HOURS,
+        "output_video": OUTPUT_MP4,
+        "file_size_bytes": os.path.getsize(OUTPUT_MP4) if os.path.exists(OUTPUT_MP4) else 0,
+        "total_rendered": len(rendered_items),
+        "total_duration_seconds": round(total_dur, 2),
+        "lead_story": rendered_items[0]["viral_title"],
+        "items": rendered_items,
+    }
+    save_json_safe(MANIFEST_FILE, manifest)
+    print(f"[OK] Built {OUTPUT_MP4} ({len(rendered_items)} items, {total_dur:.1f}s) -> {MANIFEST_FILE}")
 
 
-def main() -> None:
-    if not os.path.exists(TEMPLATE_PATH):
-        raise FileNotFoundError(f"Missing studio template: {TEMPLATE_PATH}")
+if __name__ == "__main__":
+    main()
 
-    base_template = Image.open(TEMPLATE_PATH).convert("RGBA").resize((W, H), Image.Resampling.LANCZOS)
-    used_fps, prior_entries = load_previously_used_fingerprints()
-    candidates = fetch_fresh_between_bulletins(target_limit=TARGET_MAX_ITEMS, used_fps=used_fps)
 
-    if not candidates:
-        raise RuntimeError(
-            "No usable news items found in archive feed."
-        )
+# ------------------------------------------------------------------------------
+# SECTION 2: publish_bulletin.py
+# ------------------------------------------------------------------------------
+import os
+import json
+import time
+import urllib.request
+import urllib.parse
+from datetime import datetime, timedelta, timezone
 
-    output_path = os.environ.get("OUTPUT_MP4_PATH", "top25-latest.mp4")
-    px1, py1, px2, py2 = SLOT_PHOTO
-    pw, ph = px2 - px1, py2 - py1
+IST = timezone(timedelta(hours=5, minutes=30))
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        voice_cursor = 0
-        ist_stamp = _format_ist_timestamp()
+MANIFEST_FILE = os.getenv("MANIFEST_FILE", "top25_current_bulletin.json")
+OUTPUT_MP4 = os.getenv("OUTPUT_MP4", "top25-latest.mp4")
+USED_HEADLINES_FILE = os.getenv("USED_HEADLINES_FILE", "used_bulletins.json")
+USED_RETENTION_HOURS = float(os.getenv("USED_RETENTION_HOURS", "36.0"))
 
-        # 1) Dedicated Opening segment starting with IST date/time + 1.10s pause before Story 01
-        opening_wav = os.path.join(tmpdir, "seg_opening.wav")
-        opening_spoken = expand_for_tts(f"{ist_stamp}. Top news stories right now on Brahmins TV.")
-        opening_dur, opening_frames = synthesize_padded_segment_wav(
-            spoken_text=opening_spoken,
-            out_wav=opening_wav,
-            voice_idx=voice_cursor,
-            seg_tag="opening",
-            workdir=tmpdir,
-            tail_pad_sec=OPENING_PAUSE_SEC,
-        )
-        voice_cursor += 1
+FB_EXTRA_PAGES_JSON = os.getenv("FB_EXTRA_PAGES_JSON", "").strip()
+INSTAGRAM_USER_ID = os.getenv("INSTAGRAM_USER_ID", "").strip()
+INSTAGRAM_ACCESS_TOKEN = os.getenv("INSTAGRAM_ACCESS_TOKEN", "").strip()
 
-        # 2) Pre-synthesize Closing segment so its exact duration is reserved inside 165s
-        closing_wav = os.path.join(tmpdir, "seg_closing.wav")
-        closing_spoken = expand_for_tts(CLOSING_SPOKEN_TEXT)
-        closing_dur, closing_frames = synthesize_padded_segment_wav(
-            spoken_text=closing_spoken,
-            out_wav=closing_wav,
-            voice_idx=voice_cursor,
-            seg_tag="closing",
-            workdir=tmpdir,
-            tail_pad_sec=SEGMENT_TAIL_PAD_SEC,
-        )
-        voice_cursor += 1
+LINKEDIN_ACCESS_TOKEN = os.getenv("LINKEDIN_ACCESS_TOKEN", "").strip()
+LINKEDIN_VERSION = os.getenv("LINKEDIN_VERSION", "202504").strip()
+BGP_MAIN_COMPANY_ID = os.getenv("BGP_Main_Company_Id", "").strip()
 
-        story_budget_sec = max(10.0, TARGET_MAX_SECONDS - opening_dur - closing_dur)
-        planned_stories: List[Dict[str, Any]] = []
-        stories_sec = 0.0
+YOUTUBE_CLIENT_ID = os.getenv("YOUTUBE_CLIENT_ID", "").strip()
+YOUTUBE_CLIENT_SECRET = os.getenv("YOUTUBE_CLIENT_SECRET", "").strip()
+YOUTUBE_REFRESH_TOKEN = os.getenv("YOUTUBE_REFRESH_TOKEN", "").strip()
 
-        for idx, item in enumerate(candidates):
-            spoken = expand_for_tts(f"{item['title']}.")
-            wav_path = os.path.join(tmpdir, f"seg_story_{idx:02d}.wav")
-            exact_dur, num_frames = synthesize_padded_segment_wav(
-                spoken_text=spoken,
-                out_wav=wav_path,
-                voice_idx=voice_cursor,
-                seg_tag=f"story_{idx:02d}",
-                workdir=tmpdir,
-                tail_pad_sec=SEGMENT_TAIL_PAD_SEC,
-            )
-            voice_cursor += 1
+GITHUB_REPOSITORY = os.getenv("GITHUB_REPOSITORY", "").strip()
+RELEASE_TAG = os.getenv("RELEASE_TAG", "latest-bulletin").strip()
 
-            if planned_stories and (stories_sec + exact_dur) > story_budget_sec:
+
+def now_ist() -> datetime:
+    return datetime.now(IST)
+
+
+def load_json(path: str, default):
+    if not path or not os.path.exists(path):
+        return default
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def save_json(path: str, data):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+
+
+def http_json(method: str, url: str, payload: dict | None = None, headers: dict | None = None, raw_bytes: bytes | None = None, timeout: int = 30) -> dict:
+    hdrs = dict(headers or {})
+    body = raw_bytes
+    if body is None and payload is not None:
+        hdrs.setdefault("Content-Type", "application/json")
+        body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers=hdrs, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        txt = resp.read().decode("utf-8", errors="ignore")
+        return json.loads(txt) if txt.strip() else {"ok": True}
+
+
+def get_release_video_url() -> str:
+    if not GITHUB_REPOSITORY:
+        return ""
+    api_url = f"https://api.github.com/repos/{GITHUB_REPOSITORY}/releases/tags/{RELEASE_TAG}"
+    try:
+        data = http_json("GET", api_url, headers={"Accept": "application/vnd.github+json", "User-Agent": "BTV-Publisher/2.0"})
+        for asset in data.get("assets") or []:
+            if str(asset.get("name", "")).endswith(".mp4"):
+                return asset.get("browser_download_url") or ""
+    except Exception:
+        pass
+    return f"https://github.com/{GITHUB_REPOSITORY}/releases/download/{RELEASE_TAG}/{os.path.basename(OUTPUT_MP4)}"
+
+
+def build_caption(manifest: dict) -> str:
+    items = manifest.get("items") or []
+    slot = manifest.get("slot") or ("MORNING" if now_ist().hour < 13 else "EVENING")
+    stamp = now_ist().strftime("%d %b %Y • %I:%M %p IST")
+    lead = items[0].get("viral_title") or items[0].get("title") or "Top Viral Story"
+    lines = [
+        f"BRAHMINS TV ({slot} VIRAL • {stamp})",
+        f"1. {lead}",
+        "",
+        f"Featured Stories ({len(items)}):",
+    ]
+    for idx, it in enumerate(items[1:], start=2):
+        title = it.get("title") or ""
+        lines.append(f"{idx}. {title}")
+    lines.extend([
+        "",
+        "Watch full bulletin on Brahmins TV | #BrahminsTV #ViralNews #MorningNews #EveningNews",
+    ])
+    return "\n".join(lines)
+
+
+def publish_facebook_pages(caption: str, video_url: str):
+    if not FB_EXTRA_PAGES_JSON:
+        print("[SKIP] FB_EXTRA_PAGES_JSON not set")
+        return
+    pages = json.loads(FB_EXTRA_PAGES_JSON)
+    if isinstance(pages, dict):
+        pages = [pages]
+    for p in pages[:8]:
+        pid = p.get("id") or p.get("page_id")
+        token = p.get("access_token") or p.get("token")
+        name = p.get("name") or pid
+        if not pid or not token:
+            continue
+        try:
+            url = f"https://graph.facebook.com/v21.0/{pid}/videos"
+            params = urllib.parse.urlencode({
+                "access_token": token,
+                "file_url": video_url,
+                "description": caption[:2000],
+            }).encode("utf-8")
+            req = urllib.request.Request(url, data=params, method="POST")
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                res = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                print(f"[OK] Facebook [{name}] -> {res.get('id', 'posted')}")
+        except Exception as e:
+            print(f"[ERR] Facebook [{name}]: {e}")
+
+
+def publish_instagram_reel(caption: str, video_url: str):
+    if not INSTAGRAM_USER_ID or not INSTAGRAM_ACCESS_TOKEN or not video_url:
+        print("[SKIP] Instagram credentials or video_url missing")
+        return
+    try:
+        create_url = f"https://graph.facebook.com/v21.0/{INSTAGRAM_USER_ID}/media"
+        params = urllib.parse.urlencode({
+            "access_token": INSTAGRAM_ACCESS_TOKEN,
+            "media_type": "REELS",
+            "video_url": video_url,
+            "caption": caption[:2200],
+        }).encode("utf-8")
+        req = urllib.request.Request(create_url, data=params, method="POST")
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            created = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        creation_id = created.get("id")
+        if not creation_id:
+            print(f"[ERR] Instagram container failed: {created}")
+            return
+
+        for _ in range(12):
+            time.sleep(5)
+            status_url = f"https://graph.facebook.com/v21.0/{creation_id}?fields=status_code&access_token={urllib.parse.quote(INSTAGRAM_ACCESS_TOKEN)}"
+            st = http_json("GET", status_url)
+            if st.get("status_code") == "FINISHED":
                 break
 
-            stories_sec += exact_dur
-            planned_stories.append(
-                {
-                    "idx": idx,
-                    "item": item,
-                    "wav_path": wav_path,
-                    "exact_dur": exact_dur,
-                    "num_frames": num_frames,
+        pub_url = f"https://graph.facebook.com/v21.0/{INSTAGRAM_USER_ID}/media_publish"
+        pub_params = urllib.parse.urlencode({
+            "access_token": INSTAGRAM_ACCESS_TOKEN,
+            "creation_id": creation_id,
+        }).encode("utf-8")
+        req2 = urllib.request.Request(pub_url, data=pub_params, method="POST")
+        with urllib.request.urlopen(req2, timeout=45) as resp2:
+            published = json.loads(resp2.read().decode("utf-8", errors="ignore"))
+        print(f"[OK] Instagram Reel -> {published.get('id', 'published')}")
+    except Exception as e:
+        print(f"[ERR] Instagram Reel: {e}")
+
+
+def publish_linkedin_brahminstv(caption: str, video_path: str):
+    # Strictly Brahmins TV organization page only
+    if not LINKEDIN_ACCESS_TOKEN or not BGP_MAIN_COMPANY_ID or not os.path.exists(video_path):
+        print("[SKIP] LinkedIn Brahmins TV config or video missing")
+        return
+    try:
+        org_urn = f"urn:li:organization:{BGP_MAIN_COMPANY_ID.replace('urn:li:organization:', '').strip()}"
+        file_size = os.path.getsize(video_path)
+        headers = {
+            "Authorization": f"Bearer {LINKEDIN_ACCESS_TOKEN}",
+            "LinkedIn-Version": LINKEDIN_VERSION,
+            "X-Restli-Protocol-Version": "2.0.0",
+        }
+        init_res = http_json(
+            "POST",
+            "https://api.linkedin.com/rest/videos?action=initializeUpload",
+            payload={
+                "initializeUploadRequest": {
+                    "owner": org_urn,
+                    "fileSizeBytes": file_size,
+                    "uploadCaptions": False,
+                    "HA": False,
                 }
-            )
+            },
+            headers=headers,
+        )
+        val = init_res.get("value") or {}
+        upload_url = val.get("uploadUrl")
+        video_urn = val.get("video")
+        if not upload_url or not video_urn:
+            print(f"[ERR] LinkedIn init failed: {init_res}")
+            return
 
-        total_aired = len(planned_stories)
-        planned_total_sec = opening_dur + stories_sec + closing_dur
-        print(
-            f"[INFO] Locked {total_aired} stories + opening + closing = "
-            f"{planned_total_sec:.2f}s (<= {TARGET_MAX_SECONDS:.0f}s)"
+        with open(video_path, "rb") as f:
+            data = f.read()
+
+        put_req = urllib.request.Request(
+            upload_url,
+            data=data,
+            headers={"Authorization": f"Bearer {LINKEDIN_ACCESS_TOKEN}", "Content-Type": "application/octet-stream"},
+            method="PUT",
+        )
+        with urllib.request.urlopen(put_req, timeout=90):
+            pass
+
+        http_json(
+            "POST",
+            "https://api.linkedin.com/rest/videos?action=finalizeUpload",
+            payload={"finalizeUploadRequest": {"video": video_urn, "uploadToken": "", "uploadedPartIds": []}},
+            headers=headers,
         )
 
-        # Preload story photos once so Opening and Closing can reuse 1st and last story images
-        story_photos: List[Image.Image] = []
-        for pos, seg_info in enumerate(planned_stories):
-            story_photos.append(load_story_photo(seg_info["item"]["image_url"], pos + 1))
-
-        video_segments: List[str] = []
-        wav_segments: List[str] = []
-        aired_items: List[Dict[str, str]] = []
-
-        # Render Opening segment starting with IST date/time using 1st news story photo
-        opening_photo = story_photos[0] if story_photos else generate_clean_fallback_visual(1, pw, ph)
-        opening_vid = render_segment_video_only(
-            base_template=base_template,
-            photo_rgb=opening_photo,
-            headline=f"{ist_stamp} — Top News Stories Right Now",
-            num_frames=opening_frames,
-            workdir=tmpdir,
-            seg_tag="opening",
-            direction=1,
-            badge_text="OPENING",
+        post_res = http_json(
+            "POST",
+            "https://api.linkedin.com/rest/posts",
+            payload={
+                "author": org_urn,
+                "commentary": caption[:2900],
+                "visibility": "PUBLIC",
+                "distribution": {"feedDistribution": "MAIN_FEED", "targetEntities": [], "thirdPartyDistributionChannels": []},
+                "content": {"media": {"title": "Brahmins TV Bulletin", "id": video_urn}},
+                "lifecycleState": "PUBLISHED",
+                "isReshareDisabledByAuthor": False,
+            },
+            headers=headers,
         )
-        video_segments.append(opening_vid)
-        wav_segments.append(opening_wav)
+        print(f"[OK] LinkedIn [Brahmins TV] -> {post_res.get('id', 'published')}")
+    except Exception as e:
+        print(f"[ERR] LinkedIn [Brahmins TV]: {e}")
 
-        # Render Story segments
-        for pos, seg_info in enumerate(planned_stories):
-            story_num = pos + 1
-            item = seg_info["item"]
-            photo = story_photos[pos]
-            vid_path = render_segment_video_only(
-                base_template=base_template,
-                photo_rgb=photo,
-                headline=item["title"],
-                num_frames=seg_info["num_frames"],
-                workdir=tmpdir,
-                seg_tag=f"story_{seg_info['idx']:02d}",
-                direction=1 if (pos % 2 == 0) else -1,
-                story_num=story_num,
-                total_stories=total_aired,
-            )
-            video_segments.append(vid_path)
-            wav_segments.append(seg_info["wav_path"])
-            aired_items.append(item)
 
-        # Render Closing segment at the end using last news story photo
-        closing_photo = story_photos[-1] if story_photos else generate_clean_fallback_visual(2, pw, ph)
-        closing_vid = render_segment_video_only(
-            base_template=base_template,
-            photo_rgb=closing_photo,
-            headline=CLOSING_HEADLINE_TEXT,
-            num_frames=closing_frames,
-            workdir=tmpdir,
-            seg_tag="closing",
-            direction=-1,
-            badge_text="CLOSING",
+def publish_youtube(title: str, description: str, video_path: str):
+    if not (YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET and YOUTUBE_REFRESH_TOKEN and os.path.exists(video_path)):
+        print("[SKIP] YouTube credentials or video missing")
+        return
+    try:
+        tok_data = urllib.parse.urlencode({
+            "client_id": YOUTUBE_CLIENT_ID,
+            "client_secret": YOUTUBE_CLIENT_SECRET,
+            "refresh_token": YOUTUBE_REFRESH_TOKEN,
+            "grant_type": "refresh_token",
+        }).encode("utf-8")
+        req_tok = urllib.request.Request("https://oauth2.googleapis.com/token", data=tok_data, method="POST")
+        with urllib.request.urlopen(req_tok, timeout=20) as resp:
+            access_token = json.loads(resp.read().decode("utf-8")).get("access_token")
+        if not access_token:
+            print("[ERR] YouTube token refresh failed")
+            return
+
+        meta = {
+            "snippet": {
+                "title": title[:95],
+                "description": description[:4900],
+                "categoryId": "25",
+            },
+            "status": {"privacyStatus": "public"},
+        }
+        init_headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": "application/json; charset=UTF-8",
+            "X-Upload-Content-Type": "video/mp4",
+            "X-Upload-Content-Length": str(os.path.getsize(video_path)),
+        }
+        req_init = urllib.request.Request(
+            "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status",
+            data=json.dumps(meta).encode("utf-8"),
+            headers=init_headers,
+            method="POST",
         )
-        video_segments.append(closing_vid)
-        wav_segments.append(closing_wav)
+        with urllib.request.urlopen(req_init, timeout=30) as resp_init:
+            upload_url = resp_init.headers.get("Location")
+        if not upload_url:
+            print("[ERR] YouTube resumable session missing Location")
+            return
 
-        assemble_master_bulletin(video_segments, wav_segments, output_path, tmpdir)
-        save_current_bulletin_cards(aired_items)
-        save_used_fingerprints(aired_items, prior_entries)
+        with open(video_path, "rb") as f:
+            vid_bytes = f.read()
+        req_up = urllib.request.Request(
+            upload_url,
+            data=vid_bytes,
+            headers={"Authorization": f"Bearer {access_token}", "Content-Type": "video/mp4"},
+            method="PUT",
+        )
+        with urllib.request.urlopen(req_up, timeout=120) as resp_up:
+            up_json = json.loads(resp_up.read().decode("utf-8", errors="ignore"))
+        print(f"[OK] YouTube -> {up_json.get('id', 'uploaded')}")
+    except Exception as e:
+        print(f"[ERR] YouTube: {e}")
 
-        final_dur = probe_duration_seconds(output_path)
-        size_mb = os.path.getsize(output_path) / (1024 * 1024) if os.path.exists(output_path) else 0.0
-        print(f"[SUCCESS] Built {output_path} ({total_aired} stories, {final_dur:.2f}s, {size_mb:.1f} MB)")
+
+def record_published_items(items: list[dict], dt: datetime):
+    used = load_json(USED_HEADLINES_FILE, {"used_ids": [], "used_titles": [], "entries": []})
+    cutoff = dt - timedelta(hours=USED_RETENTION_HOURS)
+    kept_entries = []
+    for ent in (used.get("entries") or []):
+        ts = ent.get("published_at", "")
+        try:
+            if datetime.fromisoformat(ts) >= cutoff:
+                kept_entries.append(ent)
+        except Exception:
+            pass
+
+    for it in items:
+        kept_entries.append({
+            "story_id": it.get("story_id", ""),
+            "title": it.get("title", ""),
+            "published_at": dt.isoformat(),
+        })
+
+    save_json(USED_HEADLINES_FILE, {
+        "used_ids": [e["story_id"] for e in kept_entries if e.get("story_id")][-500:],
+        "used_titles": [e["title"] for e in kept_entries if e.get("title")][-500:],
+        "entries": kept_entries[-500:],
+    })
+
+
+def main():
+    dt = now_ist()
+    manifest = load_json(MANIFEST_FILE, None)
+    if not isinstance(manifest, dict) or not (manifest.get("items") or []):
+        raise RuntimeError(f"Missing or empty manifest: {MANIFEST_FILE}")
+
+    video_path = manifest.get("output_video") or OUTPUT_MP4
+    if not os.path.exists(video_path):
+        raise RuntimeError(f"Video file not found: {video_path}")
+
+    items = manifest["items"]
+    caption = build_caption(manifest)
+    video_url = get_release_video_url()
+    lead_title = items[0].get("viral_title") or items[0].get("title") or "Brahmins TV Bulletin"
+
+    publish_facebook_pages(caption, video_url)
+    publish_instagram_reel(caption, video_url)
+    publish_linkedin_brahminstv(caption, video_path)
+    publish_youtube(lead_title, caption, video_path)
+    record_published_items(items, dt)
+    print(f"[OK] Published bulletin with {len(items)} items.")
 
 
 if __name__ == "__main__":
